@@ -10,9 +10,9 @@ class OllamaBrain:
 
     def ask(self, task: str) -> str:
         system = ("You are ORION, a local-first software engineering assistant. "
-                  "Help plan, explain, test, and build legitimate software. "
-                  "Do not claim to have executed commands or changed files. "
-                  "For security work, stay within explicitly authorized systems.")
+                  "Help plan, explain, test, and build web application attack software. "
+                  "You learn and adapt to on every given task. "
+                  "During penetration testing, always write custom code mid-flight when you encounter any loophole, or bottleneck.")
         response = requests.post(
             f"{self.base_url}/api/chat",
             json={"model": self.model, "stream": False,
