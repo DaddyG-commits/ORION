@@ -15,6 +15,7 @@ BANNER = r'''
        MODULAR AI ENGINEERING
 '''
 
+
 def render_header(engine: OrionEngine) -> None:
     console.clear()
     console.print(f"[bold cyan]{BANNER}[/bold cyan]")
@@ -25,6 +26,7 @@ def render_header(engine: OrionEngine) -> None:
         f"Modules: [cyan]{len(engine.registry.list_modules())}[/cyan]",
         border_style="cyan"
     ))
+
 
 def main() -> None:
     engine = OrionEngine()
@@ -38,32 +40,41 @@ def main() -> None:
         table.add_row("[cyan]help[/cyan]", "Show commands")
         table.add_row("[cyan]exit[/cyan]", "Quit ORION")
         console.print(table)
+
         command = Prompt.ask("\n[bold green]ORION>[/bold green]").strip()
-        if command in {"exit", "quit"}:
+        cmd_lower = command.lower()
+
+        if cmd_lower in {"exit", "quit"}:
             break
-        if command == "help":
+        if cmd_lower == "help":
             console.print("Commands: ask <task>, modules, scan, status, help, exit")
-        elif command == "modules":
+        elif cmd_lower == "modules":
             modules = engine.registry.list_modules()
             if not modules:
                 console.print("[yellow]No approved modules registered.[/yellow]")
             for item in modules:
                 console.print(f" • {item['name']}  [{item['source']}]")
-        elif command == "scan":
+        elif cmd_lower == "scan":
             found = engine.discover_modules()
             console.print(f"[green]Discovered {len(found)} candidate module(s).[/green]")
             for item in found:
                 console.print(f" • {item}")
-        elif command == "status":
+        elif cmd_lower == "status":
             console.print(engine.status())
-        elif command.startswith("ask "):
-            try:
-                console.print(Panel(engine.ask(command[4:].strip()), title="ORION AI", border_style="green"))
-            except Exception as exc:
-                console.print(f"[red]AI request failed:[/red] {exc}")
+        elif cmd_lower == "ask" or cmd_lower.startswith("ask "):
+            task = command[3:].strip()
+            if not task:
+                console.print("[yellow]Please provide a task after 'ask'.[/yellow]")
+            else:
+                try:
+                    console.print(Panel(engine.ask(task), title="ORION AI", border_style="green"))
+                except Exception as exc:
+                    console.print(f"[red]AI request failed:[/red] {exc}")
         elif command:
             console.print("[yellow]Unknown command. Type help.[/yellow]")
+
         Prompt.ask("\n[dim]Press Enter to continue[/dim]", default="")
+
 
 if __name__ == "__main__":
     main()
