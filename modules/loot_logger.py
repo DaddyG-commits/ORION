@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+from typing import Any
 
 from modules.telegram_notifier import send_telegram_alert
 
@@ -145,3 +146,33 @@ def save_session_loot(
         flush=True,
     )
     return loot_payload
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for loot_logger."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    target = str(payload.get("target") or payload.get("url") or "").strip()
+    body = payload.get("body") if payload.get("body") is not None else payload.get("data")
+
+    if not target and body is None:
+        return {
+            "status": "skipped",
+            "module": "loot_logger",
+            "reason": "No 'target' or 'body' provided in input_data.",
+        }
+
+    saved = save_session_loot(
+        target=target or "target",
+        endpoint=str(payload.get("endpoint") or "orion_exec"),
+        finding_type=str(payload.get("finding_type") or "ORION_ARTIFACT"),
+        status=int(payload.get("status") or 200),
+        headers=payload.get("headers") if isinstance(payload.get("headers"), dict) else {},
+        body=body if isinstance(body, str) else json.dumps(body, default=str),
+        extra_loot=payload.get("extra_loot") if isinstance(payload.get("extra_loot"), dict) else payload,
+    )
+    return {
+        "status": "completed",
+        "module": "loot_logger",
+        "persisted": saved is not None,
+        "record": saved,
+    }
