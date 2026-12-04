@@ -17,11 +17,16 @@ try:
 except ImportError:
     RollbackManager = None  # type: ignore[assignment,misc]
 
+try:
+    from core.integrator import ModuleIntegrator
+except ImportError:
+    ModuleIntegrator = None  # type: ignore[assignment,misc]
+
 
 class OrionEngine:
     """Central coordinator for ORION's adaptive engineering and assessment workflow."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_register: bool = True, auto_approve: bool = True) -> None:
         self.root = Path(__file__).resolve().parent
 
         self.registry = ModuleRegistry(
@@ -39,11 +44,17 @@ class OrionEngine:
             else None
         )
 
+        self.modules_dir = self.root / "modules"
+        self.modules_dir.mkdir(parents=True, exist_ok=True)
+
         self.generated_dir = self.root / "generated"
         self.generated_dir.mkdir(parents=True, exist_ok=True)
 
         self.history_file = self.root / "logs" / "task_history.jsonl"
         self.history_file.parent.mkdir(parents=True, exist_ok=True)
+
+        if auto_register:
+            self.sync_modules(approve=auto_approve)
 
     def _record_event(self, event: dict[str, Any]) -> None:
         record = {
@@ -293,13 +304,120 @@ class OrionEngine:
 
     def discover_modules(self) -> list[str]:
         """Discover local Python module candidates without loading them."""
-        module_dir = self.root / "modules"
-
         return sorted(
             path.stem
-            for path in module_dir.glob("*.py")
+            for path in self.modules_dir.glob("*.py")
             if not path.name.startswith("_")
         )
+
+    def sync_modules(self, *, approve: bool = True) -> list[str]:
+        """Auto-register all valid local Python modules in ORION/modules."""
+        self.modules_dir.mkdir(parents=True, exist_ok=True)
+        registered: list[str] = []
+
+        for path in sorted(self.modules_dir.glob("*.py")):
+            if path.name.startswith("_"):
+                continue
+
+            name = path.stem
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                continue
+
+            rel_source = str(path.relative_to(self.root))
+            existing = self.registry.get(name)
+
+            if existing is None:
+                self.registry.register(
+                    name,
+                    rel_source,
+                    approved=approve,
+                    metadata={
+                        "language": "python",
+                        "origin": "local_modules_dir",
+                    },
+                )
+                if approve:
+                    self.registry.update_status(name, "integrated")
+            elif approve and not existing.get("approved", False):
+                self.registry.register(
+                    name,
+                    rel_source,
+                    approved=True,
+                    metadata={
+                        **(existing.get("metadata") or {}),
+                        "language": "python",
+                        "origin": "local_modules_dir",
+                    },
+                )
+                self.registry.update_status(name, "integrated")
+
+            registered.append(name)
+
+        self._record_event({
+            "event": "modules_synced",
+            "count": len(registered),
+            "modules": registered,
+            "approved": approve,
+        })
+        return registered
+
+    def import_external_module(
+        self,
+        external_path: str | Path,
+        component_name: str,
+        *,
+        language: str = "python",
+        integrate_now: bool = False,
+        metadata: dict[str, Any] | None = None,
+    ) -> Path:
+        """Copy an external module into ORION and register it."""
+        lang = language.lower().strip()
+        if lang not in {"python", "go"}:
+            raise ValueError("Language must be python or go.")
+
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component_name):
+            raise ValueError("Component name must use letters, numbers, and underscores.")
+
+        src = Path(external_path).expanduser().resolve()
+        expected_ext = ".py" if lang == "python" else ".go"
+        if not src.is_file() or src.suffix != expected_ext:
+            raise ValueError(f"Expected an existing {expected_ext} file.")
+
+        target_name = f"{component_name}{expected_ext}"
+        staged = self.generated_dir / target_name
+        staged.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        base_meta = {
+            "language": lang,
+            "imported_from": str(src),
+            **(metadata or {}),
+        }
+
+        if integrate_now and ModuleIntegrator is not None:
+            integrator = ModuleIntegrator(self.root, self.registry)
+            return integrator.integrate(
+                artifact=staged,
+                name=component_name,
+                language=lang,
+                metadata=base_meta,
+            )
+
+        self.registry.register(
+            component_name,
+            str(staged.relative_to(self.root)),
+            approved=False,
+            metadata={
+                **base_meta,
+                "execution_status": "staged_external",
+            },
+        )
+        self._record_event({
+            "event": "external_module_staged",
+            "name": component_name,
+            "language": lang,
+            "source": str(staged.relative_to(self.root)),
+        })
+        return staged
 
     def import_approved_module(self, module_name: str) -> Any:
         """Load only a module explicitly marked approved in the registry."""
@@ -311,6 +429,34 @@ class OrionEngine:
             )
 
         return self.loader.load_local_module(module_name)
+
+    def execute_module(
+        self,
+        module_name: str,
+        input_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Load an approved module from ORION/modules and call its run(input_data) entry point."""
+        mod = self.import_approved_module(module_name)
+        runner = getattr(mod, "run", None)
+        if not callable(runner):
+            raise AttributeError(
+                f"Module '{module_name}' does not define a callable run(input_data) function."
+            )
+
+        payload = input_data if isinstance(input_data, dict) else {}
+        output = runner(payload)
+        if not isinstance(output, dict):
+            raise TypeError(
+                f"Module '{module_name}' run() must return a dict, got {type(output).__name__}."
+            )
+
+        self._record_event({
+            "event": "module_executed",
+            "module": module_name,
+            "input_keys": list(payload.keys()),
+            "status": "completed",
+        })
+        return output
 
     def status(self) -> str:
         modules = self.registry.list_modules()
