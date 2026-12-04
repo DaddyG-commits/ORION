@@ -1,4 +1,3 @@
-
 import json
 import os
 import re
@@ -18,8 +17,20 @@ class OllamaBrain:
         self.model = os.getenv("ORION_OLLAMA_MODEL", "qwen3:4b")
         self.provider_name = "Ollama (local)"
         self.timeout = float(
-            os.getenv("ORION_OLLAMA_TIMEOUT", "180")
+            os.getenv("ORION_OLLAMA_TIMEOUT", "240")
         )
+        self.keep_alive = os.getenv("ORION_OLLAMA_KEEP_ALIVE", "15m")
+        self.ask_max_tokens = int(os.getenv("ORION_ASK_MAX_TOKENS", "512"))
+        self.plan_max_tokens = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1024"))
+        self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "1536"))
+
+    @staticmethod
+    def _strip_thinking(text: str) -> str:
+        # Remove completed <think>...</think> blocks
+        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+        # If truncated before </think>, strip from <think> onward
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        return cleaned.strip()
 
     def _system_prompt(self) -> str:
         return """
@@ -64,42 +75,61 @@ ORION Go worker contract:
 Generated worker components must access the target network.
 """
 
-    def _chat(self, messages: list[dict[str, str]]) -> str:
+    def _chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        num_predict: int = 512,
+        temperature: float = 0.2,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "messages": messages,
+            "options": {
+                "temperature": temperature,
+                "num_predict": num_predict,
+            },
+        }
+
         response = requests.post(
             f"{self.base_url}/api/chat",
-            json={
-                "model": self.model,
-                "stream": False,
-                "messages": messages,
-                "options": {
-                    "temperature": 0.2,
-                },
-            },
-            timeout=self.timeout,
+            json=payload,
+            timeout=(10.0, self.timeout),
         )
         response.raise_for_status()
 
-        content = response.json().get("message", {}).get("content")
-
-        if not isinstance(content, str) or not content.strip():
+        raw_content = response.json().get("message", {}).get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
             raise RuntimeError("Ollama returned an empty response.")
 
-        return content.strip()
+        cleaned = self._strip_thinking(raw_content)
+        if not cleaned:
+            raise RuntimeError(
+                "Model response contained only reasoning output and hit the token limit."
+            )
+
+        return cleaned
 
     def ask(self, task: str) -> str:
         if not task.strip():
             return "Please provide a task."
 
-        return self._chat([
-            {
-                "role": "system",
-                "content": self._system_prompt(),
-            },
-            {
-                "role": "user",
-                "content": task.strip(),
-            },
-        ])
+        return self._chat(
+            [
+                {
+                    "role": "system",
+                    "content": self._system_prompt(),
+                },
+                {
+                    "role": "user",
+                    "content": task.strip(),
+                },
+            ],
+            num_predict=self.ask_max_tokens,
+        )
 
     def plan(self, task: str) -> dict[str, Any]:
         if not task.strip():
@@ -145,15 +175,22 @@ Return valid JSON only:
 Do not claim that any action has already been performed.
 """
 
-        raw = self._chat([
-            {"role": "system", "content": self._system_prompt()},
-            {"role": "user", "content": prompt},
-        ])
+        raw = self._chat(
+            [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": prompt},
+            ],
+            num_predict=self.plan_max_tokens,
+        )
+
+        # Strip markdown fences if wrapped around JSON
+        fenced = re.sub(r"^\s*```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+        fenced = re.sub(r"\s*```\s*$", "", fenced).strip()
 
         try:
-            result = json.loads(raw)
+            result = json.loads(fenced)
         except json.JSONDecodeError:
-            match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+            match = re.search(r"\{.*\}", fenced, flags=re.DOTALL)
             if not match:
                 raise ValueError("Ollama did not return valid plan JSON.")
             result = json.loads(match.group(0))
@@ -179,7 +216,7 @@ Do not claim that any action has already been performed.
         language: str,
         component_name: str,
     ) -> str:
-        language = language.lower()
+        language = language.lower().strip()
 
         if language not in {"python", "go"}:
             raise ValueError("Language must be python or go.")
@@ -223,10 +260,13 @@ Rules:
 - Do not claim that a component has been tested when it is not.
 """
 
-        source = self._chat([
-            {"role": "system", "content": self._system_prompt()},
-            {"role": "user", "content": prompt},
-        ])
+        source = self._chat(
+            [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": prompt},
+            ],
+            num_predict=self.code_max_tokens,
+        )
 
         source = re.sub(
             r"^\s*```(?:python|go)?\s*",
