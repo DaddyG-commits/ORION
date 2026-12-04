@@ -38,20 +38,20 @@ def show_help() -> None:
     table.add_column("Description")
 
     table.add_row("ask <task>", "Ask local Qwen a question")
-    table.add_row("plan <task>", "Generate a structured engineering plan")
+    table.add_row("plan <task>", "Generate an engineering plan")
     table.add_row(
         "run <python|go> <task>",
-        "Run the adaptive engineering lifecycle",
+        "Run adaptive code generation, testing and integration",
     )
     table.add_row(
-        "assess <client> <domain> <python|go> <task>",
-        "Run a scope-checked client assessment workflow",
+        "assess <client> <target> <task>",
+        "Run a scope-checked red-team web assessment",
     )
     table.add_row("modules", "List registered components")
-    table.add_row("scan", "Discover local Python module candidates")
+    table.add_row("scan", "Discover local Python modules")
     table.add_row("rollback <component>", "Roll back an integrated component")
-    table.add_row("status", "Display ORION system status")
-    table.add_row("help", "Display this help")
+    table.add_row("status", "Display system status")
+    table.add_row("help", "Display available commands")
     table.add_row("exit", "Shut down ORION")
 
     console.print(table)
@@ -71,7 +71,7 @@ def display_result(result: dict) -> None:
 
 
 def handle(engine: OrionEngine, command: str) -> bool:
-    parts = command.split(maxsplit=4)
+    parts = command.split(maxsplit=3)
     if not parts:
         return True
 
@@ -140,6 +140,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         plan = engine.plan(task)
+
         console.print(
             Panel(
                 json.dumps(plan, indent=2, ensure_ascii=False),
@@ -151,9 +152,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "run":
         if len(parts) < 3:
-            console.print(
-                "[yellow]Usage: run <python|go> <task>[/yellow]"
-            )
+            console.print("[yellow]Usage: run <python|go> <task>[/yellow]")
             return True
 
         language = parts[1].lower()
@@ -164,38 +163,56 @@ def handle(engine: OrionEngine, command: str) -> bool:
             language=language,
             input_data={"task": task},
         )
+
         display_result(result)
         return True
 
     if action == "assess":
-        if len(parts) < 5:
+        if len(parts) < 4:
             console.print(
-                "[yellow]Usage: assess <client> <domain> <python|go> <task>[/yellow]"
+                "[yellow]Usage: assess <client> <target> <task>[/yellow]"
             )
             return True
 
         client_id = parts[1]
         target = parts[2]
-        language = parts[3].lower()
-        task = parts[4]
+        task = parts[3]
 
-        result = engine.run_adaptive(
-            task,
-            language=language,
-            input_data={
-                "task": task,
-                "target": target,
-                "client_id": client_id,
-            },
+        report = engine.assess_target(
             client_id=client_id,
             target=target,
         )
 
-        display_result(result)
+        analysis = engine.ask(
+            "Analyze this authorized red-team web assessment output. "
+            "Identify attack surface exposure, missing protections, "
+            "cookie/CORS/TLS signals, and concrete fixes.\n\n"
+            + json.dumps(report, indent=2)
+            + "\n\nClient task: "
+            + task
+        )
+
+        console.print(
+            Panel(
+                json.dumps(report, indent=2),
+                title="Web Assessment Evidence",
+                border_style="cyan",
+            )
+        )
+
+        console.print(
+            Panel(
+                analysis,
+                title="Qwen Red-Team Analysis",
+                border_style="green",
+            )
+        )
+
         return True
 
     if action == "ask":
         task = command[len(parts[0]):].strip()
+
         if not task:
             console.print("[yellow]Usage: ask <task>[/yellow]")
             return True
@@ -203,6 +220,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         task = command
 
     response = engine.ask(task)
+
     console.print(
         Panel(response, title="ORION AI", border_style="green")
     )
