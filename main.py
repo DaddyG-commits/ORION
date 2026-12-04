@@ -184,9 +184,9 @@ def handle(engine: OrionEngine, command: str) -> bool:
         )
 
         analysis = engine.ask(
-            "Analyze this authorized red-team web assessment output. "
-            "Identify attack surface exposure, missing protections, "
-            "cookie/CORS/TLS signals, and concrete fixes.\n\n"
+            "Provide a concise, direct red-team assessment with no preamble or "
+            "reasoning commentary. Use four short sections: "
+            "1. Exposure, 2. Missing Protections, 3. TLS/Cookies/CORS, 4. Fixes.\n\n"
             + json.dumps(report, indent=2)
             + "\n\nClient task: "
             + task
