@@ -1,7 +1,10 @@
-
 from datetime import datetime, timezone
+import importlib
+import json
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from builders.go_builder import write_go_source
 from builders.python_builder import write_python_script
@@ -15,6 +18,13 @@ from core.validator import ComponentValidator
 
 class AdaptiveOrchestrator:
     """Coordinates planning, generation, validation, attack execution and recovery."""
+
+    CHAINABLE_MODULES = [
+        "stealth_ops",
+        "dom_sink_inspector",
+        "session_hijacker",
+        "api_fuzzer",
+    ]
 
     def __init__(
         self,
@@ -38,10 +48,184 @@ class AdaptiveOrchestrator:
 
         self.generated_dir = self.root / "generated"
         self.generated_dir.mkdir(parents=True, exist_ok=True)
+        self.custom_checks_dir = self.root / "reports" / "custom_checks"
+        self.custom_checks_dir.mkdir(parents=True, exist_ok=True)
 
     def _new_name(self, attempt: int) -> str:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         return f"orion_component_{stamp}_{attempt}"
+
+    def _normalize_target_url(self, target: str) -> str:
+        raw = (target or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw:
+            return f"https://{raw}"
+        return raw
+
+    def _invoke_registered_module(
+        self,
+        module_name: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        for import_path in (f"modules.{module_name}", module_name):
+            try:
+                mod = importlib.import_module(import_path)
+                run_fn = getattr(mod, "run", None)
+                if callable(run_fn):
+                    res = run_fn(payload)
+                    return (
+                        res
+                        if isinstance(res, dict)
+                        else {"status": "completed", "module": module_name, "result": res}
+                    )
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "module": module_name,
+                    "error": str(exc),
+                }
+        return {
+            "status": "missing",
+            "module": module_name,
+            "error": "Module not importable or missing run(input_data)",
+        }
+
+    def _select_modules(self, evidence: dict[str, Any]) -> list[str]:
+        selected = ["stealth_ops", "dom_sink_inspector"]
+        cookies = evidence.get("cookie_posture") or {}
+        missing_headers = {
+            str(h).lower() for h in (evidence.get("security_headers_missing") or [])
+        }
+
+        if cookies.get("cookies_seen", 0) > 0 or cookies.get("any_missing_httponly"):
+            selected.append("session_hijacker")
+        if "content-security-policy" in missing_headers or evidence.get("status_code") == 200:
+            selected.append("api_fuzzer")
+
+        ordered: list[str] = []
+        for name in selected:
+            if name in self.CHAINABLE_MODULES and name not in ordered:
+                ordered.append(name)
+        return ordered
+
+    def _generate_custom_check(
+        self,
+        client_id: str,
+        target_url: str,
+        task: str,
+        evidence: dict[str, Any],
+    ) -> Path:
+        parsed = urlsplit(target_url)
+        host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        script_path = self.custom_checks_dir / f"check_{host_slug}_{stamp}.py"
+
+        missing_headers = sorted(evidence.get("security_headers_missing") or [])
+        script_body = f'''#!/usr/bin/env python3
+"""
+Generated ORION assessment script
+Client: {client_id}
+Target: {target_url}
+Task: {task}
+"""
+import json
+import sys
+import httpx
+
+TARGET_URL = {target_url!r}
+MISSING_HEADERS = {missing_headers!r}
+
+
+def run(input_data: dict | None = None) -> dict:
+    url = str((input_data or {{}}).get("target") or TARGET_URL)
+    if not url.startswith(("http://", "https://")):
+        url = f"https://{{url}}"
+
+    with httpx.Client(verify=True, timeout=10.0, follow_redirects=True) as client:
+        resp = client.get(url)
+
+    headers_lower = {{k.lower(): v for k, v in resp.headers.items()}}
+    set_cookies = resp.headers.get_list("set-cookie") if hasattr(resp.headers, "get_list") else []
+
+    still_missing = [h for h in MISSING_HEADERS if h.lower() not in headers_lower]
+    cookie_flags = [
+        {{
+            "index": idx,
+            "secure": "secure" in c.lower(),
+            "httponly": "httponly" in c.lower(),
+        }}
+        for idx, c in enumerate(set_cookies, 1)
+    ]
+
+    return {{
+        "status": "completed",
+        "target": url,
+        "http_status": resp.status_code,
+        "still_missing_headers": still_missing,
+        "cookies": cookie_flags,
+    }}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(), indent=2))
+    sys.exit(0)
+'''
+        script_path.write_text(script_body, encoding="utf-8")
+        return script_path
+
+    def assess_target(
+        self,
+        client_id: str,
+        target: str,
+        task: str,
+        evidence: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Chains registered modules and writes a custom check script from assessment evidence."""
+        ev = dict(evidence) if isinstance(evidence, dict) else {}
+        target_url = self._normalize_target_url(target)
+
+        self.record({
+            "event": "assessment_chaining_started",
+            "client_id": client_id,
+            "target": target_url,
+            "task": task,
+        })
+
+        chained_names = self._select_modules(ev)
+        module_outputs: dict[str, Any] = {}
+
+        for mod_name in chained_names:
+            module_outputs[mod_name] = self._invoke_registered_module(
+                mod_name,
+                {
+                    "client_id": client_id,
+                    "target": target_url,
+                    "base_url": target_url,
+                    "task": task,
+                    "evidence": ev,
+                },
+            )
+
+        custom_script = self._generate_custom_check(client_id, target_url, task, ev)
+        rel_script = str(custom_script.relative_to(self.root))
+
+        summary = {
+            "status": "completed",
+            "client_id": client_id,
+            "target": target_url,
+            "task": task,
+            "chained_modules": chained_names,
+            "module_results": module_outputs,
+            "custom_script": rel_script,
+        }
+
+        self.record({
+            "event": "assessment_chaining_completed",
+            **summary,
+        })
+
+        return summary
 
     def _generate(
         self,
