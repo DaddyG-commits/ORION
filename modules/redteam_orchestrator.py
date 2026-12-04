@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-REDTEAM_ORCHESTRATOR.PY — Chains registered ORION modules and generates custom follow-up scripts
+REDTEAM_ORCHESTRATOR.PY v1.0 — Chains registered ORION modules and generates custom follow-up scripts
 from web assessment findings.
 """
 from __future__ import annotations
