@@ -222,6 +222,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         )
 
         chained = report.get("chained_modules") or {}
+        reactive_probe = report.get("reactive_probe")
         custom_script = report.get("custom_script")
         analysis = report.get("analysis")
 
@@ -235,15 +236,21 @@ def handle(engine: OrionEngine, command: str) -> bool:
                 + task
             )
 
+        evidence_view = {
+            k: v
+            for k, v in report.items()
+            if k not in {"chained_modules", "analysis"}
+        }
+
         console.print(
             Panel(
-                json.dumps(report, indent=2, default=str),
+                json.dumps(evidence_view, indent=2, default=str),
                 title="Web Assessment Evidence",
                 border_style="cyan",
             )
         )
 
-        if chained or custom_script:
+        if chained or custom_script or reactive_probe:
             console.print(
                 Panel(
                     json.dumps(
@@ -254,6 +261,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
                                 for k, v in chained.items()
                             },
                             "custom_script": custom_script,
+                            "reactive_probe": reactive_probe,
                         },
                         indent=2,
                         default=str,
