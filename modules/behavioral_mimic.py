@@ -3,10 +3,12 @@
 BEHAVIORAL_MIMIC.PY v8.6 — Pacing Jitter, Client Hints & Browser Fallback Helper
 """
 import asyncio
+import concurrent.futures
 import hashlib
 import os
 import random
 import time
+from typing import Any
 
 from modules.loot_logger import save_session_loot
 from modules.telemetry import stream_proof
@@ -129,3 +131,40 @@ async def solve_edge_challenge_with_browser(target_url):
                 await browser.close()
             except Exception:
                 pass
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for behavioral_mimic."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    hints = get_randomized_hints()
+    delay = apply_behavioral_jitter(
+        base_mean=payload.get("base_mean", 0.08),
+        min_delay=payload.get("min_delay", 0.02),
+        max_delay=payload.get("max_delay", 0.25),
+    )
+
+    target = str(payload.get("target") or payload.get("target_url") or payload.get("url") or "").strip()
+    captured_cookies = None
+    if target and bool(payload.get("capture_browser_cookies", False)):
+        captured_cookies = _run_coro_sync(solve_edge_challenge_with_browser(target))
+
+    return {
+        "status": "completed",
+        "module": "behavioral_mimic",
+        "jitter_applied_sec": round(delay, 4),
+        "hints": hints,
+        "target": target or None,
+        "cookies": captured_cookies,
+    }
