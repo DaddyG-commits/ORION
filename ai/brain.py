@@ -9,8 +9,21 @@ import requests
 class OllamaBrain:
     """Local-first AI engineering interface powered by Ollama."""
 
-    _PREAMBLE_PATTERNS = re.compile(
-        r"^(?:we are given|let's break down|let us break down|step-by-step analysis:|okay,?\s+let's|here is a breakdown)\b",
+    _PREAMBLE_LINE_RE = re.compile(
+        r"^(?:"
+        r"we are given|let's break down|let us break down|step-by-step analysis:|"
+        r"okay,?\s+let's|here is a breakdown|the user asks:|response plan:|"
+        r"clarification:|let me re-read:|however,\s+note:|however,\s+the problem"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    _META_LINE_RE = re.compile(
+        r"^\s*(?:"
+        r"the user asks:|response plan:|clarification:|let me re-read:|"
+        r"but note:|however,\s+(?:the problem|note:)|we must respond|we should acknowledge|"
+        r"we are to respond|since the user hasn't"
+        r")\b",
         re.IGNORECASE,
     )
 
@@ -41,14 +54,20 @@ class OllamaBrain:
         cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
         cleaned = cleaned.strip()
 
-        # If model emitted an unlabelled reasoning preamble before numbered sections, trim to "1. "
-        first_line = cleaned.splitlines()[0].strip() if cleaned else ""
-        if first_line and cls._PREAMBLE_PATTERNS.match(first_line):
-            match = re.search(r"(?m)^1\.\s+", cleaned)
-            if match:
-                cleaned = cleaned[match.start():].strip()
+        if not cleaned:
+            return ""
 
-        return cleaned
+        lines = cleaned.splitlines()
+        filtered_lines = [line for line in lines if not cls._META_LINE_RE.match(line)]
+        candidate = "\n".join(filtered_lines).strip() if filtered_lines else cleaned
+
+        first_line = candidate.splitlines()[0].strip() if candidate else ""
+        if first_line and cls._PREAMBLE_LINE_RE.match(first_line):
+            match = re.search(r"(?m)^(?:1\.\s+|#{1,3}\s+)", candidate)
+            if match:
+                candidate = candidate[match.start():].strip()
+
+        return candidate.strip()
 
     def _system_prompt(self) -> str:
         return """
@@ -161,7 +180,10 @@ Generated worker components must access the target network.
                 },
                 {
                     "role": "user",
-                    "content": task.strip(),
+                    "content": (
+                        "Respond directly and concisely as ORION without meta-commentary "
+                        "or internal monologue.\n\n" + task.strip()
+                    ),
                 },
             ],
             num_predict=token_budget,
@@ -219,7 +241,6 @@ Do not claim that any action has already been performed.
             num_predict=self.plan_max_tokens,
         )
 
-        # Strip markdown fences if wrapped around JSON
         fenced = re.sub(r"^\s*```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
         fenced = re.sub(r"\s*```\s*$", "", fenced).strip()
 
