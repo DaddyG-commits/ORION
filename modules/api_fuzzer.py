@@ -11,10 +11,12 @@ Features:
 """
 
 import asyncio
+import concurrent.futures
 import json
 import random
 import sys
 import hashlib
+from typing import Any
 import httpx
 
 # Import centralized framework loot exfiltration, telemetry, behavioral mimicry, and Telegram notifier
@@ -200,6 +202,44 @@ async def run_api_fuzzer(target_url: str):
     fuzzer = APIFuzzer(cognitive_operator=None, base_url=target_url)
     await fuzzer.run()
     return True
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for api_fuzzer."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    target = str(
+        payload.get("target")
+        or payload.get("base_url")
+        or payload.get("target_url")
+        or payload.get("url")
+        or ""
+    ).strip()
+
+    if not target:
+        return {
+            "status": "skipped",
+            "module": "api_fuzzer",
+            "reason": "No 'target' or 'base_url' provided in input_data.",
+        }
+
+    _run_coro_sync(run_api_fuzzer(target))
+    return {
+        "status": "completed",
+        "module": "api_fuzzer",
+        "target": target,
+    }
 
 if __name__ == "__main__":
     pass
