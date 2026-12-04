@@ -3,11 +3,12 @@
 TELEGRAM_NOTIFIER.PY v8.8 — Centralized Zero-Noise Telemetry & Alert Dispatcher
 """
 import asyncio
+import concurrent.futures
 import html
 import json
 import os
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 
 import httpx
 
@@ -103,7 +104,7 @@ async def send_telegram_alert(loot_type: str, details: Union[dict, str]):
         details_str = f"<code>{_escape_html(serialized_details)}</code>"
 
     base_header = (
-        "🚨 <b>BRUTEDOG V8.8 — VERIFIED EXPLOIT LOOT</b> 🚨\n"
+        "🚨 <b>ORION v1.0 — VERIFIED EXPLOIT LOOT</b> 🚨\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 <b>Vector:</b> <code>{_escape_html(str(loot_type).upper())}</code>\n\n"
     )
@@ -115,7 +116,7 @@ async def send_telegram_alert(loot_type: str, details: Union[dict, str]):
         chunks = [details_str[i : i + max_chunk_size] for i in range(0, len(details_str), max_chunk_size)]
         messages = [
             (
-                f"🚨 <b>BRUTEDOG V8.8 [Part {idx}/{len(chunks)}]</b> 🚨\n"
+                f"🚨 <b>ORION v1.0 [Part {idx}/{len(chunks)}]</b> 🚨\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>Vector:</b> <code>{_escape_html(str(loot_type).upper())}</code>\n\n"
                 f"{chunk}\n"
@@ -140,3 +141,44 @@ async def send_telegram_alert(loot_type: str, details: Union[dict, str]):
                     await asyncio.sleep(0.3)
     except Exception:
         pass
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for telegram_notifier."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    loot_type = str(payload.get("loot_type") or payload.get("event") or payload.get("type") or "").strip()
+    details = payload.get("details") if payload.get("details") is not None else payload.get("message")
+
+    if not loot_type and details is None:
+        return {
+            "status": "skipped",
+            "module": "telegram_notifier",
+            "reason": "No 'loot_type', 'event', or 'details' provided in input_data.",
+        }
+
+    bot_token, chat_id = _resolve_config()
+    if not bot_token or not chat_id:
+        return {
+            "status": "skipped",
+            "module": "telegram_notifier",
+            "reason": "Telegram token or chat ID not configured.",
+        }
+
+    _run_coro_sync(send_telegram_alert(loot_type or "ORION_EVENT", details if details is not None else payload))
+    return {
+        "status": "completed",
+        "module": "telegram_notifier",
+        "loot_type": loot_type or "ORION_EVENT",
+    }
