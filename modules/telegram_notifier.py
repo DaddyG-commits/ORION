@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TELEGRAM_NOTIFIER.PY v8.8 — Centralized Zero-Noise Telemetry & Alert Dispatcher
+TELEGRAM_NOTIFIER.PY v1.0 — Centralized Zero-Noise Telemetry & Alert Dispatcher
 """
 import asyncio
 import concurrent.futures
