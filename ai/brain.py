@@ -9,6 +9,11 @@ import requests
 class OllamaBrain:
     """Local-first AI engineering interface powered by Ollama."""
 
+    _PREAMBLE_PATTERNS = re.compile(
+        r"^(?:we are given|let's break down|let us break down|step-by-step analysis:|okay,?\s+let's|here is a breakdown)\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self) -> None:
         self.base_url = os.getenv(
             "ORION_OLLAMA_URL",
@@ -21,16 +26,26 @@ class OllamaBrain:
         )
         self.keep_alive = os.getenv("ORION_OLLAMA_KEEP_ALIVE", "15m")
         self.ask_max_tokens = int(os.getenv("ORION_ASK_MAX_TOKENS", "512"))
+        self.assess_max_tokens = int(os.getenv("ORION_ASSESS_MAX_TOKENS", "1152"))
         self.plan_max_tokens = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1024"))
         self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "1536"))
 
-    @staticmethod
-    def _strip_thinking(text: str) -> str:
+    @classmethod
+    def _strip_thinking(cls, text: str) -> str:
         # Remove completed <think>...</think> blocks
         cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
         # If truncated before </think>, strip from <think> onward
         cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-        return cleaned.strip()
+        cleaned = cleaned.strip()
+
+        # If model emitted an unlabelled reasoning preamble before numbered sections, trim to "1. "
+        first_line = cleaned.splitlines()[0].strip() if cleaned else ""
+        if first_line and cls._PREAMBLE_PATTERNS.match(first_line):
+            match = re.search(r"(?m)^1\.\s+", cleaned)
+            if match:
+                cleaned = cleaned[match.start():].strip()
+
+        return cleaned
 
     def _system_prompt(self) -> str:
         return """
@@ -68,7 +83,7 @@ The function must return a JSON-compatible dictionary.
 ORION Go worker contract:
 - Read one JSON object from standard input.
 - Perform the requested local computation.
-- Write exactly one JSON object to standard output.
+- Write one JSON object to standard output.
 - Use Go standard-library packages only.
 - Do not write diagnostic messages to standard output.
 
@@ -113,9 +128,11 @@ Generated worker components must access the target network.
 
         return cleaned
 
-    def ask(self, task: str) -> str:
+    def ask(self, task: str, *, max_tokens: int | None = None) -> str:
         if not task.strip():
             return "Please provide a task."
+
+        token_budget = max_tokens if max_tokens is not None else self.ask_max_tokens
 
         return self._chat(
             [
@@ -128,7 +145,7 @@ Generated worker components must access the target network.
                     "content": task.strip(),
                 },
             ],
-            num_predict=self.ask_max_tokens,
+            num_predict=token_budget,
         )
 
     def plan(self, task: str) -> dict[str, Any]:
