@@ -216,5 +216,10 @@ class OrionEngine:
             f"Approved components: {approved}\n"
             f"Task history: {self.history_file}\n"
             "Engineering mode: adaptive planning and attack code generation\n"
-            "Execution: generated artifacts are not auto-executed"
+            "Execution: generated artifacts are auto-executed"
+            "Adaptive planning: enabled\n"
+            "Bottleneck detection: enabled\n"
+            "Code generation: enabled\n"
+            "Isolated execution: Docker required\n"
+            "Repair attempts: configurable"
         )
