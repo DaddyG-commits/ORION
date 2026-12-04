@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-REDTEAM_ORCHESTRATOR.PY v1.0 — Chains registered ORION modules and generates custom follow-up scripts
+REDTEAM_ORCHESTRATOR.PY v1.1 — Chains registered ORION modules and generates custom follow-up scripts
 from web assessment findings.
 """
 from __future__ import annotations
@@ -13,15 +13,24 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-CUSTOM_SCRIPTS_DIR = BASE_DIR / "reports" / "custom_checks"
+BASE_DIR = Path(__file__).resolve().parent.parent if Path(__file__).resolve().parent.name == "modules" else Path(__file__).resolve().parent
 
 REGISTERED_MODULES = [
     "session_hijacker",
     "dom_sink_inspector",
     "api_fuzzer",
     "stealth_ops",
+    "replayer",
+    "privilege_escalator",
+    "jwt_algorithm_confusion",
+    "live_login_verifier",
 ]
+
+
+def _custom_scripts_dir() -> Path:
+    path = BASE_DIR / "reports" / "custom_checks"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _normalize_target_url(target: str) -> str:
@@ -50,14 +59,20 @@ def select_modules_from_evidence(evidence: dict[str, Any]) -> list[str]:
     """Selects which registered modules to chain based on observed assessment gaps."""
     selected = ["stealth_ops", "dom_sink_inspector"]
     cookies = evidence.get("cookie_posture") or {}
-    missing_headers = {h.lower() for h in (evidence.get("security_headers_missing") or [])}
+    missing_headers = {
+        str(h).lower() for h in (evidence.get("security_headers_missing") or [])
+    }
 
     if cookies.get("cookies_seen", 0) > 0 or cookies.get("any_missing_httponly"):
-        selected.append("session_hijacker")
+        selected.extend(["session_hijacker", "live_login_verifier"])
     if "content-security-policy" in missing_headers or evidence.get("status_code") == 200:
-        selected.append("api_fuzzer")
+        selected.extend([
+            "api_fuzzer",
+            "privilege_escalator",
+            "jwt_algorithm_confusion",
+            "replayer",
+        ])
 
-    # Preserve order without duplicates
     seen: set[str] = set()
     ordered: list[str] = []
     for name in selected:
@@ -67,15 +82,21 @@ def select_modules_from_evidence(evidence: dict[str, Any]) -> list[str]:
     return ordered
 
 
-def generate_custom_verification_script(client_id: str, target_url: str, evidence: dict[str, Any]) -> Path:
+def generate_custom_verification_script(
+    client_id: str,
+    target_url: str,
+    evidence: dict[str, Any],
+) -> Path:
     """Generates a custom Python check script tailored to the missing headers and cookie flags."""
-    CUSTOM_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    scripts_dir = _custom_scripts_dir()
     parsed = urlsplit(target_url)
     host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    script_path = CUSTOM_SCRIPTS_DIR / f"verify_{host_slug}_{stamp}.py"
+    script_path = scripts_dir / f"verify_{host_slug}_{stamp}.py"
 
-    expected_missing = sorted(evidence.get("security_headers_missing") or [])
+    expected_missing = sorted(
+        str(h) for h in (evidence.get("security_headers_missing") or [])
+    )
     script_code = f'''#!/usr/bin/env python3
 """
 Custom verification script for client={client_id} target={target_url}
@@ -93,7 +114,11 @@ def main() -> int:
         resp = client.get(TARGET_URL)
 
     headers_lower = {{k.lower(): v for k, v in resp.headers.items()}}
-    set_cookies = resp.headers.get_list("set-cookie") if hasattr(resp.headers, "get_list") else []
+    set_cookies = (
+        resp.headers.get_list("set-cookie")
+        if hasattr(resp.headers, "get_list")
+        else []
+    )
 
     print(f"Target: {{TARGET_URL}} | Status: {{resp.status_code}}")
     for h in EXPECTED_MISSING_HEADERS:
@@ -117,10 +142,17 @@ if __name__ == "__main__":
     return script_path
 
 
-def run_chained_assessment(client_id: str, target: str, task: str, evidence: dict[str, Any]) -> dict[str, Any]:
+def run_chained_assessment(
+    client_id: str,
+    target: str,
+    task: str,
+    evidence: dict[str, Any],
+    shared_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     target_url = _normalize_target_url(target)
     modules_to_run = select_modules_from_evidence(evidence)
     module_outputs: dict[str, Any] = {}
+    ctx: dict[str, Any] = dict(shared_context or {})
 
     for mod_name in modules_to_run:
         payload = {
@@ -129,8 +161,17 @@ def run_chained_assessment(client_id: str, target: str, task: str, evidence: dic
             "base_url": target_url,
             "task": task,
             "evidence": evidence,
+            "shared_context": ctx,
         }
-        module_outputs[mod_name] = _safe_module_run(mod_name, payload)
+        res = _safe_module_run(mod_name, payload)
+        module_outputs[mod_name] = res
+
+        if isinstance(res, dict):
+            if isinstance(res.get("shared_context"), dict):
+                ctx.update(res["shared_context"])
+            tokens = res.get("harvested_tokens")
+            if isinstance(tokens, list) and tokens:
+                ctx.setdefault("harvested_tokens", []).extend(tokens)
 
     script_file = generate_custom_verification_script(client_id, target_url, evidence)
 
@@ -140,13 +181,19 @@ def run_chained_assessment(client_id: str, target: str, task: str, evidence: dic
         "task": task,
         "chained_modules": modules_to_run,
         "module_results": module_outputs,
+        "shared_context": ctx,
         "generated_script": str(script_file),
     }
 
 
 def run(input_data: dict[str, Any]) -> dict[str, Any]:
     payload = input_data if isinstance(input_data, dict) else {}
-    target = str(payload.get("target") or payload.get("target_url") or payload.get("url") or "").strip()
+    target = str(
+        payload.get("target")
+        or payload.get("target_url")
+        or payload.get("url")
+        or ""
+    ).strip()
     if not target:
         return {
             "status": "skipped",
@@ -157,8 +204,9 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
     client_id = str(payload.get("client_id") or payload.get("client") or "default_client").strip()
     task = str(payload.get("task") or "assessment").strip()
     evidence = payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {}
+    shared_ctx = payload.get("shared_context") if isinstance(payload.get("shared_context"), dict) else {}
 
-    result = run_chained_assessment(client_id, target, task, evidence)
+    result = run_chained_assessment(client_id, target, task, evidence, shared_context=shared_ctx)
     return {
         "status": "completed",
         "module": "redteam_orchestrator",
