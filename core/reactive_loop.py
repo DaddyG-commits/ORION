@@ -1,0 +1,102 @@
+import ast
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+
+def _build_digest(
+    target_url: str,
+    task: str,
+    report: dict[str, Any],
+    chained: dict[str, Any],
+) -> dict[str, Any]:
+    hits = []
+    for row in (chained.get("stealth_ops") or {}).get("results") or []:
+        if isinstance(row, dict) and row.get("status") in (200, 301, 302, 401, 403):
+            hits.append({"path": row.get("path"), "status": row.get("status")})
+
+    sess_res = chained.get("session_hijacker") or {}
+    sess_obj = sess_res.get("session") or {}
+    cookies = sess_obj.get("cookies") or {}
+
+    return {
+        "target": target_url,
+        "task": task,
+        "status_code": report.get("status_code"),
+        "missing_headers": report.get("security_headers_missing") or [],
+        "cookie_posture": report.get("cookie_posture") or {},
+        "cookie_names": list(cookies.keys()),
+        "has_csrf_token": bool(sess_res.get("csrf_token")),
+        "path_hits": hits,
+    }
+
+
+def run_reactive_probe_with_repair(
+    engine: Any,
+    client_id: str,
+    target_url: str,
+    task: str,
+    report: dict[str, Any],
+    chained: dict[str, Any],
+    *,
+    max_repairs: int = 1,
+) -> dict[str, Any]:
+    """Generates, AST-validates, executes, and repairs once if needed a custom probe."""
+    checks_dir = Path(engine.root) / "reports" / "custom_checks"
+    checks_dir.mkdir(parents=True, exist_ok=True)
+    parsed = urlsplit(target_url)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    script_path = checks_dir / f"probe_{slug}_{stamp}.py"
+
+    digest = _build_digest(target_url, task, report, chained)
+    error_feedback = ""
+
+    for attempt in range(max_repairs + 1):
+        prompt = (
+            f"Target: {target_url}\n"
+            f"Client: {client_id}\n"
+            f"Task: {task}\n"
+            f"Findings digest: {json.dumps(digest, default=str)}\n"
+            "Write a Python module with `def run(input_data: dict) -> dict:` using "
+            "standard library (`urllib.request`, `ssl`, `json`) or `httpx` to check "
+            "response headers, cookie flags, and status codes on the observed paths.\n"
+            "Never hardcode secrets; return a JSON-serializable dict."
+        )
+        if error_feedback:
+            prompt += f"\nPrevious attempt failed with:\n{error_feedback}\nFix the bug."
+
+        code = engine.ai.generate_code(
+            task=prompt,
+            language="python",
+            component_name=script_path.stem,
+        )
+        try:
+            ast.parse(code)
+            script_path.write_text(code, encoding="utf-8")
+
+            ns: dict[str, Any] = {}
+            exec(compile(code, str(script_path), "exec"), ns)
+            runner = ns.get("run")
+            if not callable(runner):
+                raise RuntimeError("Missing callable run(input_data) function.")
+
+            output = runner({"target": target_url, "client_id": client_id, "digest": digest})
+            return {
+                "status": "completed",
+                "attempts": attempt + 1,
+                "script_path": str(script_path.relative_to(engine.root)),
+                "output": output if isinstance(output, dict) else {"result": output},
+            }
+        except Exception as exc:
+            error_feedback = str(exc)
+
+    return {
+        "status": "failed",
+        "attempts": max_repairs + 1,
+        "script_path": str(script_path.relative_to(engine.root)) if script_path.exists() else None,
+        "error": error_feedback,
+    }
