@@ -7,14 +7,19 @@ from typing import Any
 from ai.brain import OllamaBrain
 from builders.go_builder import write_go_source
 from builders.python_builder import write_python_script
-from core.web_assessor import WebBaselineAssessor
 from core.loader import SafeModuleLoader
 from core.permission import ScopePolicy
 from core.registry import ModuleRegistry
+from core.web_assessor import RedTeamWebAssessor
+
+try:
+    from core.rollback import RollbackManager
+except ImportError:
+    RollbackManager = None  # type: ignore[assignment,misc]
 
 
 class OrionEngine:
-    """Central coordinator for ORION's adaptive engineering workflow."""
+    """Central coordinator for ORION's adaptive engineering and assessment workflow."""
 
     def __init__(self) -> None:
         self.root = Path(__file__).resolve().parent
@@ -27,6 +32,12 @@ class OrionEngine:
         )
         self.loader = SafeModuleLoader(self.root)
         self.ai = OllamaBrain()
+        self.web_assessor = RedTeamWebAssessor(policy=self.policy)
+        self.rollback_manager = (
+            RollbackManager(self.root, self.registry)
+            if RollbackManager is not None
+            else None
+        )
 
         self.generated_dir = self.root / "generated"
         self.generated_dir.mkdir(parents=True, exist_ok=True)
@@ -53,6 +64,37 @@ class OrionEngine:
             "authorized": allowed,
         })
         return allowed
+
+    def assess_target(self, client_id: str, target: str) -> dict[str, Any]:
+        """Run a scope-checked red-team assessment against an authorized domain."""
+        if not self.authorize_client_domain(client_id, target):
+            self._record_event({
+                "event": "assessment_denied",
+                "client_id": client_id,
+                "target": target,
+            })
+            raise PermissionError(
+                f"Client '{client_id}' is not authorized for domain '{target}'."
+            )
+
+        try:
+            report = self.web_assessor.assess(target, client_id=client_id)
+        except Exception as exc:
+            self._record_event({
+                "event": "assessment_failed",
+                "client_id": client_id,
+                "target": target,
+                "error": str(exc),
+            })
+            raise
+
+        self._record_event({
+            "event": "assessment_completed",
+            "client_id": client_id,
+            "target": report.get("target", target),
+            "report": report,
+        })
+        return report
 
     def ask(self, task: str) -> str:
         task = task.strip()
@@ -224,10 +266,19 @@ class OrionEngine:
         }
 
     def rollback(self, component_name: str) -> str:
-        """Roll back a component in the registry if supported."""
+        """Roll back a component in the registry or module directory."""
         name = component_name.strip()
         if not name:
             return "Component name is required."
+
+        if self.rollback_manager is not None:
+            result = self.rollback_manager.rollback(name)
+            self._record_event({
+                "event": "component_rollback",
+                "component": name,
+                "result": str(result),
+            })
+            return str(result)
 
         if hasattr(self.registry, "rollback"):
             result = self.registry.rollback(name)
@@ -282,6 +333,7 @@ class OrionEngine:
             f"Approved components: {approved}\n"
             f"Permissions file: {self.policy.path}\n"
             f"Task history: {self.history_file}\n"
+            "Red-team web assessment: enabled\n"
             "Adaptive planning: enabled\n"
             "Bottleneck detection: enabled\n"
             "Code generation: enabled\n"
