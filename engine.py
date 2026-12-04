@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 from datetime import datetime, timezone
@@ -115,70 +116,298 @@ class OrionEngine:
                     ordered.append(mod_name)
         return ordered
 
-    def _generate_custom_check_script(
+    def _build_finding_digest(
+        self,
+        target_url: str,
+        task: str,
+        report: dict[str, Any],
+        chained_results: dict[str, Any],
+    ) -> dict[str, Any]:
+        interesting_paths: list[dict[str, Any]] = []
+        for row in (chained_results.get("stealth_ops") or {}).get("results") or []:
+            if isinstance(row, dict) and row.get("status") in (200, 301, 302, 401, 403):
+                interesting_paths.append({
+                    "path": row.get("path"),
+                    "status": row.get("status"),
+                })
+
+        sess_res = chained_results.get("session_hijacker") or {}
+        sess_obj = sess_res.get("session") or {}
+        cookies = sess_obj.get("cookies") or {}
+
+        return {
+            "target": target_url,
+            "task": task,
+            "status_code": report.get("status_code"),
+            "missing_headers": report.get("security_headers_missing") or [],
+            "disclosed_headers": report.get("disclosed_headers") or {},
+            "cookie_posture": report.get("cookie_posture") or {},
+            "captured_cookie_names": list(cookies.keys()),
+            "has_csrf_token": bool(sess_res.get("csrf_token")),
+            "interesting_paths": interesting_paths,
+        }
+
+    def _run_reactive_probe(
+        self,
+        client_id: str,
+        target_url: str,
+        task: str,
+        digest: dict[str, Any],
+        *,
+        max_repairs: int = 1,
+    ) -> dict[str, Any]:
+        """Generate, validate, execute, and repair once if needed a custom verification script."""
+        parsed = urlsplit(target_url)
+        host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        script_path = self.custom_checks_dir / f"probe_{host_slug}_{stamp}.py"
+
+        last_error = ""
+        for attempt in range(max_repairs + 1):
+            prompt = (
+                f"Target: {target_url}\n"
+                f"Client: {client_id}\n"
+                f"Task: {task}\n"
+                f"Findings digest: {json.dumps(digest, default=str)}\n"
+                "Create a self-contained Python module exposing `def run(input_data: dict) -> dict:` "
+                "that inspects HTTP headers, cookie flags, and observed endpoints on the target "
+                "and returns a JSON-serializable dict."
+            )
+            if last_error:
+                prompt += (
+                    f"\nPrevious attempt failed with error:\n{last_error}\n"
+                    "Produce a corrected script that avoids this error."
+                )
+
+            try:
+                source = self.ai.generate_code(
+                    task=prompt,
+                    language="python",
+                    component_name=script_path.stem,
+                )
+                ast.parse(source)
+                script_path.write_text(source, encoding="utf-8")
+
+                namespace: dict[str, Any] = {}
+                exec(compile(source, str(script_path), "exec"), namespace)
+                runner = namespace.get("run")
+                if not callable(runner):
+                    raise RuntimeError("Generated script lacks callable run(input_data).")
+
+                output = runner({
+                    "client_id": client_id,
+                    "target": target_url,
+                    "digest": digest,
+                })
+                result = {
+                    "status": "completed",
+                    "attempts": attempt + 1,
+                    "script_path": str(script_path.relative_to(self.root)),
+                    "output": output if isinstance(output, dict) else {"result": output},
+                }
+                self._record_event({
+                    "event": "reactive_probe_completed",
+                    "client_id": client_id,
+                    "target": target_url,
+                    **result,
+                })
+                return result
+            except Exception as exc:
+                last_error = str(exc)
+                self._record_event({
+                    "event": "reactive_probe_attempt_failed",
+                    "client_id": client_id,
+                    "target": target_url,
+                    "attempt": attempt + 1,
+                    "error": last_error,
+                })
+
+        failed = {
+            "status": "failed",
+            "attempts": max_repairs + 1,
+            "script_path": str(script_path.relative_to(self.root)) if script_path.exists() else None,
+            "error": last_error,
+        }
+        self._record_event({
+            "event": "reactive_probe_failed",
+            "client_id": client_id,
+            "target": target_url,
+            **failed,
+        })
+        return failed
+
+    def _assessment_tool_schemas(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_module",
+                    "description": "Execute an approved ORION security module against the target.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "module_name": {
+                                "type": "string",
+                                "enum": self.CHAINABLE_ASSESSMENT_MODULES,
+                            },
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["module_name"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_custom_probe",
+                    "description": "Generate and run a custom Python probe script based on current findings.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "focus": {"type": "string"},
+                        },
+                        "required": ["focus"],
+                    },
+                },
+            },
+        ]
+
+    def _run_tool_calling_loop(
         self,
         client_id: str,
         target_url: str,
         task: str,
         report: dict[str, Any],
-    ) -> Path:
-        parsed = urlsplit(target_url)
-        host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        script_path = self.custom_checks_dir / f"check_{host_slug}_{stamp}.py"
+        max_steps: int = 4,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Use native Ollama tool calling if available; otherwise fall back to deterministic chaining."""
+        chained_results: dict[str, Any] = {}
+        probe_result: dict[str, Any] | None = None
 
-        missing_headers = sorted(report.get("security_headers_missing") or [])
-        script_code = f'''#!/usr/bin/env python3
-"""
-Custom verification script for client={client_id} target={target_url}
-Task: {task}
-"""
-import json
-import sys
-import httpx
+        if not hasattr(self.ai, "chat_with_tools"):
+            for mod_name in self._select_chain_modules(report):
+                try:
+                    chained_results[mod_name] = self.execute_module(
+                        mod_name,
+                        {
+                            "client_id": client_id,
+                            "target": target_url,
+                            "base_url": target_url,
+                            "task": task,
+                            "evidence": report,
+                        },
+                    )
+                except Exception as exc:
+                    chained_results[mod_name] = {
+                        "status": "error",
+                        "module": mod_name,
+                        "error": str(exc),
+                    }
+            digest = self._build_finding_digest(target_url, task, report, chained_results)
+            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=1)
+            return chained_results, probe_result
 
-TARGET_URL = {target_url!r}
-EXPECTED_MISSING_HEADERS = {missing_headers!r}
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are ORION's assessment controller. Use run_module and run_custom_probe "
+                    "to gather evidence and verify findings on the authorized target, then conclude."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps({
+                    "client_id": client_id,
+                    "target": target_url,
+                    "task": task,
+                    "initial_evidence": {
+                        "status_code": report.get("status_code"),
+                        "missing_headers": report.get("security_headers_missing"),
+                        "cookie_posture": report.get("cookie_posture"),
+                        "disclosed_headers": report.get("disclosed_headers"),
+                    },
+                }, default=str),
+            },
+        ]
 
+        for _ in range(max_steps):
+            assistant_msg = self.ai.chat_with_tools(messages, self._assessment_tool_schemas())
+            tool_calls = (assistant_msg or {}).get("tool_calls") or []
+            if not tool_calls:
+                break
 
-def run(input_data: dict[str, object] | None = None) -> dict[str, object]:
-    url = str((input_data or {{}}).get("target") or TARGET_URL)
-    if not url.startswith(("http://", "https://")):
-        url = f"https://{{url}}"
+            messages.append(assistant_msg)
+            for call in tool_calls:
+                fn = (call or {}).get("function") or {}
+                fn_name = fn.get("name")
+                raw_args = fn.get("arguments") or {}
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
 
-    with httpx.Client(verify=True, timeout=10.0, follow_redirects=True) as client:
-        resp = client.get(url)
+                if fn_name == "run_module":
+                    mod_name = str(args.get("module_name") or "").strip()
+                    if mod_name in self.CHAINABLE_ASSESSMENT_MODULES:
+                        try:
+                            res = self.execute_module(
+                                mod_name,
+                                {
+                                    "client_id": client_id,
+                                    "target": target_url,
+                                    "base_url": target_url,
+                                    "task": task,
+                                    "evidence": report,
+                                },
+                            )
+                        except Exception as exc:
+                            res = {"status": "error", "module": mod_name, "error": str(exc)}
+                        chained_results[mod_name] = res
+                        tool_payload = res
+                    else:
+                        tool_payload = {"status": "rejected", "reason": "Module not allowed"}
 
-    headers_lower = {{k.lower(): v for k, v in resp.headers.items()}}
-    set_cookies = (
-        resp.headers.get_list("set-cookie")
-        if hasattr(resp.headers, "get_list")
-        else []
-    )
-    still_missing = [h for h in EXPECTED_MISSING_HEADERS if h.lower() not in headers_lower]
-    cookies = [
-        {{
-            "index": idx,
-            "secure": "secure" in c.lower(),
-            "httponly": "httponly" in c.lower(),
-        }}
-        for idx, c in enumerate(set_cookies, 1)
-    ]
-    return {{
-        "status": "completed",
-        "target": url,
-        "http_status": resp.status_code,
-        "still_missing_headers": still_missing,
-        "cookies": cookies,
-    }}
+                elif fn_name == "run_custom_probe":
+                    focus = str(args.get("focus") or task).strip()
+                    digest = self._build_finding_digest(
+                        target_url, f"{task} | focus: {focus}", report, chained_results
+                    )
+                    probe_result = self._run_reactive_probe(
+                        client_id, target_url, f"{task} | focus: {focus}", digest, max_repairs=1
+                    )
+                    tool_payload = probe_result
+                else:
+                    tool_payload = {"status": "ignored", "tool": fn_name}
 
+                messages.append({
+                    "role": "tool",
+                    "name": fn_name or "tool",
+                    "content": json.dumps(tool_payload, default=str),
+                })
 
-if __name__ == "__main__":
-    print(json.dumps(run(), indent=2))
-    sys.exit(0)
-'''
-        script_path.write_text(script_code, encoding="utf-8")
-        return script_path
+        if not chained_results:
+            for mod_name in self._select_chain_modules(report):
+                try:
+                    chained_results[mod_name] = self.execute_module(
+                        mod_name,
+                        {
+                            "client_id": client_id,
+                            "target": target_url,
+                            "base_url": target_url,
+                            "task": task,
+                            "evidence": report,
+                        },
+                    )
+                except Exception as exc:
+                    chained_results[mod_name] = {
+                        "status": "error",
+                        "module": mod_name,
+                        "error": str(exc),
+                    }
+
+        if probe_result is None:
+            digest = self._build_finding_digest(target_url, task, report, chained_results)
+            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=1)
+
+        return chained_results, probe_result
 
     def _synthesize_assessment_analysis(
         self,
@@ -187,43 +416,45 @@ if __name__ == "__main__":
         task: str,
         report: dict[str, Any],
         chained_results: dict[str, Any],
-        custom_script_rel: str,
+        probe_result: dict[str, Any] | None,
     ) -> str:
-        if not hasattr(self.ai, "ask"):
-            return ""
-
-        compact_context = {
+        digest = self._build_finding_digest(target_url, task, report, chained_results)
+        context = {
             "client_id": client_id,
-            "target": target_url,
-            "task": task,
-            "status_code": report.get("status_code"),
-            "tls_details": report.get("tls_details"),
-            "security_headers_present": report.get("security_headers_present"),
-            "security_headers_missing": report.get("security_headers_missing"),
-            "disclosed_headers": report.get("disclosed_headers"),
-            "cookie_posture": report.get("cookie_posture"),
-            "chained_modules_ran": list(chained_results.keys()),
+            "digest": digest,
             "chained_statuses": {
                 k: (v.get("status") if isinstance(v, dict) else "done")
                 for k, v in chained_results.items()
             },
-            "custom_script": custom_script_rel,
+            "reactive_probe": {
+                "status": (probe_result or {}).get("status"),
+                "script_path": (probe_result or {}).get("script_path"),
+                "attempts": (probe_result or {}).get("attempts"),
+                "output_keys": list(((probe_result or {}).get("output") or {}).keys()),
+            },
         }
 
-        prompt = (
-            "Provide a concise, direct red-team assessment in four short sections:\n"
-            "1. Exposure\n"
-            "2. Missing Protections\n"
-            "3. TLS/Cookies/CORS\n"
-            "4. Fixes\n"
-            "Keep each section brief and finish all four sections.\n\n"
-            f"Evidence:\n{json.dumps(compact_context, indent=2)}"
-        )
+        if hasattr(self.ai, "assess_summary"):
+            try:
+                return self.ai.assess_summary(context, task=task)
+            except Exception as exc:
+                return f"Analysis error: {exc}"
 
-        try:
-            return self.ai.ask(prompt)
-        except Exception as exc:
-            return f"Analysis error: {exc}"
+        if hasattr(self.ai, "ask"):
+            prompt = (
+                "Provide a concise, direct red-team assessment in four complete sections:\n"
+                "1. Exposure\n"
+                "2. Missing Protections\n"
+                "3. TLS/Cookies/CORS\n"
+                "4. Fixes\n\n"
+                f"Digest:\n{json.dumps(context, indent=2, default=str)}"
+            )
+            try:
+                return self.ai.ask(prompt)
+            except Exception as exc:
+                return f"Analysis error: {exc}"
+
+        return ""
 
     def assess_target(
         self,
@@ -235,7 +466,7 @@ if __name__ == "__main__":
         generate_script: bool = True,
         analyze: bool = True,
     ) -> dict[str, Any]:
-        """Run a scope-checked red-team assessment, chain modules, and generate a check script."""
+        """Run a scope-checked red-team assessment, chain modules, and run a reactive probe."""
         if not self.authorize_client_domain(client_id, target):
             self._record_event({
                 "event": "assessment_denied",
@@ -259,34 +490,20 @@ if __name__ == "__main__":
 
         target_url = self._normalize_target_url(report.get("requested_url") or target)
         chained_results: dict[str, Any] = {}
-        custom_script_rel: str | None = None
+        probe_result: dict[str, Any] | None = None
 
         if chain_modules:
-            for mod_name in self._select_chain_modules(report):
-                try:
-                    chained_results[mod_name] = self.execute_module(
-                        mod_name,
-                        {
-                            "client_id": client_id,
-                            "target": target_url,
-                            "base_url": target_url,
-                            "task": task,
-                            "evidence": report,
-                        },
-                    )
-                except Exception as exc:
-                    chained_results[mod_name] = {
-                        "status": "error",
-                        "module": mod_name,
-                        "error": str(exc),
-                    }
-
-        if generate_script:
-            script_path = self._generate_custom_check_script(
+            chained_results, probe_result = self._run_tool_calling_loop(
                 client_id, target_url, task, report
             )
-            custom_script_rel = str(script_path.relative_to(self.root))
 
+        if generate_script and probe_result is None:
+            digest = self._build_finding_digest(target_url, task, report, chained_results)
+            probe_result = self._run_reactive_probe(
+                client_id, target_url, task, digest, max_repairs=1
+            )
+
+        custom_script_rel = (probe_result or {}).get("script_path")
         analysis = (
             self._synthesize_assessment_analysis(
                 client_id,
@@ -294,7 +511,7 @@ if __name__ == "__main__":
                 task,
                 report,
                 chained_results,
-                custom_script_rel or "",
+                probe_result,
             )
             if analyze
             else ""
@@ -304,6 +521,7 @@ if __name__ == "__main__":
             **report,
             "task": task,
             "chained_modules": chained_results,
+            "reactive_probe": probe_result,
             "custom_script": custom_script_rel,
             "analysis": analysis,
         }
