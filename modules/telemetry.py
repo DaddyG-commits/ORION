@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sys
+from typing import Any
 
 from modules.telegram_notifier import send_telegram_alert
 
@@ -197,3 +198,32 @@ def stream_proof(exploit_type, endpoint, payload, response_body, proof_data):
     }
     broadcast_tg_alert_sync(f"Verified Exploit Loot [{exploit_type}]", telegram_payload)
     return True
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for telemetry."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    body = payload.get("response_body") if payload.get("response_body") is not None else payload.get("body")
+    body_str = body if isinstance(body, str) else (json.dumps(body, default=str) if body is not None else "")
+    extracted = extract_valuable_loot(body_str)
+
+    exploit_type = payload.get("exploit_type") or payload.get("event")
+    endpoint = payload.get("endpoint") or payload.get("target")
+    proof_data = payload.get("proof_data") if payload.get("proof_data") is not None else payload.get("proof")
+
+    streamed = False
+    if exploit_type and (body_str or proof_data is not None):
+        streamed = stream_proof(
+            exploit_type=str(exploit_type),
+            endpoint=str(endpoint or "orion_stream"),
+            payload=payload.get("payload", {}),
+            response_body=body_str,
+            proof_data=proof_data if proof_data is not None else {"status": payload.get("status", 200)},
+        )
+
+    return {
+        "status": "completed",
+        "module": "telemetry",
+        "streamed": streamed,
+        "extracted_loot": extracted,
+    }
