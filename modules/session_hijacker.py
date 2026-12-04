@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SESSION_HIJACKER.PY v8.8 — Advanced Session Seeding, JWT Key Confusion & Token Replay (Elite Red Team Adversarial Edition)
+SESSION_HIJACKER.PY v1.0 — Advanced Session Seeding, JWT Key Confusion & Token Replay (Elite Red Team Adversarial Edition)
 Features:
 - Dynamic target resolution & multi-framework CSRF/token harvesting (Laravel, Rails, Express, Django)
 - Automated JWT algorithm downgrade & HMAC public-key confusion fuzzing (RS256 -> HS256)
