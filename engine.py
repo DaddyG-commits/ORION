@@ -1,34 +1,220 @@
+
+import json
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
 from ai.brain import OllamaBrain
-from core.registry import ModuleRegistry
+from builders.go_builder import write_go_source
+from builders.python_builder import write_python_script
 from core.loader import SafeModuleLoader
+from core.registry import ModuleRegistry
+
 
 class OrionEngine:
-    """Coordinates AI requests and explicitly approved local modules."""
+    """Central coordinator for ORION's adaptive engineering workflow."""
+
     def __init__(self) -> None:
         self.root = Path(__file__).resolve().parent
-        self.registry = ModuleRegistry(self.root / "config" / "module_registry.json")
+
+        self.registry = ModuleRegistry(
+            self.root / "config" / "module_registry.json"
+        )
         self.loader = SafeModuleLoader(self.root)
         self.ai = OllamaBrain()
 
+        self.generated_dir = self.root / "generated"
+        self.generated_dir.mkdir(parents=True, exist_ok=True)
+
+        self.history_file = self.root / "logs" / "task_history.jsonl"
+        self.history_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def _record_event(self, event: dict[str, Any]) -> None:
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            **event,
+        }
+
+        with self.history_file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
     def ask(self, task: str) -> str:
+        task = task.strip()
         if not task:
             return "Please provide a task."
-        return self.ai.ask(task)
+
+        self._record_event({
+            "event": "task_started",
+            "task": task,
+        })
+
+        try:
+            response = self.ai.ask(task)
+
+            self._record_event({
+                "event": "task_response",
+                "task": task,
+                "status": "completed",
+            })
+
+            return response
+
+        except Exception as exc:
+            self._record_event({
+                "event": "task_failed",
+                "task": task,
+                "error": str(exc),
+            })
+            raise
+
+    def plan(self, task: str) -> dict[str, Any]:
+        """Generate and record a structured engineering plan."""
+        task = task.strip()
+        if not task:
+            raise ValueError("Please provide a task to plan.")
+
+        plan = self.ai.plan(task)
+
+        self._record_event({
+            "event": "engineering_plan",
+            "task": task,
+            "plan": plan,
+        })
+
+        return plan
+
+    def build_component(
+        self,
+        language: str,
+        filename: str,
+        task: str,
+        *,
+        overwrite: bool = False,
+    ) -> Path:
+        """
+        Generate and save a Python or Go source artifact.
+
+        This does not execute, import, or automatically integrate
+        the generated component.
+        """
+        language = language.lower().strip()
+        task = task.strip()
+
+        if language not in {"python", "go"}:
+            raise ValueError("Language must be python or go.")
+
+        expected_extension = ".py" if language == "python" else ".go"
+
+        if (
+            not filename.endswith(expected_extension)
+            or Path(filename).name != filename
+            or filename.startswith(".")
+        ):
+            raise ValueError(
+                f"Filename must be a plain {expected_extension} filename."
+            )
+
+        component_name = Path(filename).stem
+
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component_name):
+            raise ValueError("Component name must use letters, numbers, and underscores.")
+
+        if not task:
+            raise ValueError("Provide a description of the component.")
+
+        source = self.ai.generate_code(
+            task=task,
+            language=language,
+            component_name=component_name,
+        )
+
+        if language == "python":
+            output_path = write_python_script(
+                filename,
+                source,
+                self.generated_dir,
+                overwrite=overwrite,
+                executable=False,
+            )
+        else:
+            output_path = write_go_source(
+                filename,
+                source,
+                self.generated_dir,
+                overwrite=overwrite,
+                executable=False,
+            )
+
+        relative_path = str(output_path.relative_to(self.root))
+
+        self.registry.register(
+            component_name,
+            relative_path,
+            approved=False,
+            metadata={
+                "language": language,
+                "task": task,
+                "validation": (
+                    "python_ast_parse"
+                    if language == "python"
+                    else "gofmt"
+                ),
+                "execution_status": "not_executed",
+            },
+        )
+
+        self._record_event({
+            "event": "component_generated",
+            "name": component_name,
+            "language": language,
+            "source": relative_path,
+            "status": "generated",
+        })
+
+        return output_path
 
     def discover_modules(self) -> list[str]:
-        """Discover candidates only; discovery never grants execution permission."""
-        return [p.stem for p in (self.root / "modules").glob("*.py") if not p.name.startswith("_")]
+        """Discover local Python module candidates without loading them."""
+        module_dir = self.root / "modules"
+
+        return sorted(
+            path.stem
+            for path in module_dir.glob("*.py")
+            if not path.name.startswith("_")
+        )
 
     def import_approved_module(self, module_name: str) -> Any:
+        """Load only a module explicitly marked approved in the registry."""
         record = self.registry.get(module_name)
+
         if not record or not record.get("approved", False):
-            raise PermissionError(f"Module '{module_name}' is not approved.")
+            raise PermissionError(
+                f"Module '{module_name}' is not approved."
+            )
+
         return self.loader.load_local_module(module_name)
 
     def status(self) -> str:
-        return (f"Root: {self.root}\nOllama endpoint: {self.ai.base_url}\n"
-                f"Model: {self.ai.model or 'not configured'}\n"
-                f"Registered modules: {len(self.registry.list_modules())}\n"
-                "Execution policy: explicit approval required")
+        modules = self.registry.list_modules()
+        generated = sum(
+            1 for item in modules
+            if item.get("status") == "generated"
+        )
+        approved = sum(
+            1 for item in modules
+            if item.get("approved", False)
+        )
+
+        return (
+            f"Root: {self.root}\n"
+            f"AI provider: {self.ai.provider_name}\n"
+            f"Ollama endpoint: {self.ai.base_url}\n"
+            f"Model: {self.ai.model}\n"
+            f"Registered components: {len(modules)}\n"
+            f"Generated components: {generated}\n"
+            f"Approved components: {approved}\n"
+            f"Task history: {self.history_file}\n"
+            "Engineering mode: adaptive planning and attack code generation\n"
+            "Execution: generated artifacts are not auto-executed"
+        )
