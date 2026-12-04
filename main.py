@@ -1,9 +1,11 @@
 import json
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
+from rich.text import Text
 
 from engine import OrionEngine
 
@@ -11,23 +13,31 @@ from engine import OrionEngine
 console = Console()
 
 BANNER = r'''
-   ____  ____  ___ ___  _   _
-  / __ \/ __ \/  _/ _ \| \ | |
- | |  | |  _/ / /| | | |  \| |
- | |__| | |  | | | |_| | |\  |
-  \____/|_|  |___\___/|_| \_|
-       MODULAR AI ENGINEERING
+   ██████╗ ██████╗ ██╗ ██████╗ ███╗   ██╗
+  ██╔═══██╗██╔══██╗██║██╔═══██╗████╗  ██║
+  ██║   ██║██████╔╝██║██║   ██║██╔██╗ ██║
+  ██║   ██║██╔══██╗██║██║   ██║██║╚██╗██║
+  ╚██████╔╝██║  ██║██║╚██████╔╝██║ ╚████║
+   ╚═════╝ ╚═╝  ╚═╝╚═╝ ╚═════╝ ╚═╝  ╚═══╝
+   ✦ ───── MODULAR AI ENGINEERING ───── ✦
 '''
+
+BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
 
 
 def show_header(engine: OrionEngine) -> None:
-    console.print(f"[bold cyan]{BANNER}[/bold cyan]")
+    banner = Text()
+    for line, color in zip(BANNER.strip("\n").splitlines(), BANNER_COLORS):
+        banner.append(line + "\n", style=f"bold {color}")
+    console.print(banner)
+
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI engineering\n"
-            f"Provider: [cyan]{engine.ai.provider_name}[/cyan] | "
-            f"Model: [cyan]{engine.ai.model}[/cyan]",
+            f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
+            f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan]",
             border_style="cyan",
+            expand=False,
         )
     )
 
