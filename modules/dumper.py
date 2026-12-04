@@ -8,8 +8,10 @@ import time
 import ssl
 import imaplib
 import asyncio
+import concurrent.futures
 import sys
 import hashlib
+from typing import Any
 from urllib.parse import urlparse
 
 from modules.loot_logger import save_session_loot
@@ -319,6 +321,46 @@ async def execute_memory_dumper(target_host, *args, **kwargs):
     except Exception as exc:
         terminal(f"{ANSI['RED']}[-] execute_memory_dumper warning: {exc}{ANSI['RESET']}")
         return [], {}
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for dumper."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    target = str(
+        payload.get("target")
+        or payload.get("target_host")
+        or payload.get("host")
+        or payload.get("url")
+        or ""
+    ).strip()
+
+    if not target:
+        return {
+            "status": "skipped",
+            "module": "dumper",
+            "reason": "No 'target', 'target_host', or 'host' provided in input_data.",
+        }
+
+    creds, vault = _run_coro_sync(execute_memory_dumper(target))
+    return {
+        "status": "completed",
+        "module": "dumper",
+        "target": target,
+        "harvested_credentials": creds,
+        "vault_secrets": vault,
+    }
 
 
 if __name__ == "__main__":
