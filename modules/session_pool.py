@@ -266,3 +266,48 @@ class PersistentSessionPool:
         except Exception as exc:
             logger.debug(f"Async request failed for {method} {url}: {exc}")
             return 0, {}, ""
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for session_pool."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    base_url = str(
+        payload.get("base_url")
+        or payload.get("target")
+        or payload.get("target_url")
+        or payload.get("url")
+        or ""
+    ).strip()
+
+    if not base_url:
+        return {
+            "status": "skipped",
+            "module": "session_pool",
+            "reason": "No 'base_url', 'target', or 'url' provided in input_data.",
+        }
+
+    method = str(payload.get("method") or "GET").upper()
+    path = str(payload.get("path") or "/")
+    req_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else None
+
+    pool = PersistentSessionPool(base_url=base_url)
+    try:
+        if isinstance(payload.get("cookies"), (dict, str)):
+            pool.sync_cookies(payload["cookies"])
+        if isinstance(payload.get("headers"), dict):
+            pool.update_headers(payload["headers"])
+        if payload.get("csrf_token"):
+            pool.set_csrf_token(str(payload["csrf_token"]))
+
+        status, headers, body = pool.request(method, path, payload=req_payload)
+        return {
+            "status": "completed",
+            "module": "session_pool",
+            "base_url": base_url,
+            "path": path,
+            "http_status": status,
+            "cookies": dict(pool.cookie_jar),
+            "body_sample": body[:500],
+        }
+    finally:
+        pool.close()
