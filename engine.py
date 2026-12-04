@@ -1,4 +1,3 @@
-
 import json
 import re
 from datetime import datetime, timezone
@@ -9,6 +8,7 @@ from ai.brain import OllamaBrain
 from builders.go_builder import write_go_source
 from builders.python_builder import write_python_script
 from core.loader import SafeModuleLoader
+from core.permission import ScopePolicy
 from core.registry import ModuleRegistry
 
 
@@ -20,6 +20,9 @@ class OrionEngine:
 
         self.registry = ModuleRegistry(
             self.root / "config" / "module_registry.json"
+        )
+        self.policy = ScopePolicy(
+            self.root / "config" / "permissions.json"
         )
         self.loader = SafeModuleLoader(self.root)
         self.ai = OllamaBrain()
@@ -38,6 +41,17 @@ class OrionEngine:
 
         with self.history_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def authorize_client_domain(self, client_id: str, domain: str) -> bool:
+        """Verify client ID and exact domain authorization."""
+        allowed = self.policy.authorize(client_id, domain)
+        self._record_event({
+            "event": "scope_check",
+            "client_id": client_id,
+            "domain": domain,
+            "authorized": allowed,
+        })
+        return allowed
 
     def ask(self, task: str) -> str:
         task = task.strip()
@@ -174,6 +188,57 @@ class OrionEngine:
 
         return output_path
 
+    def run_adaptive(
+        self,
+        task: str,
+        *,
+        language: str = "python",
+        input_data: dict[str, Any] | None = None,
+        client_id: str | None = None,
+        target: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a planned workflow, enforcing client/domain scope when provided."""
+        cleaned_task = task.strip()
+        if not cleaned_task:
+            return {"status": "failed", "error": "Task is required."}
+
+        if client_id is not None or target is not None:
+            if not client_id or not target or not self.authorize_client_domain(client_id, target):
+                return {
+                    "status": "denied",
+                    "error": "Client ID or target domain is not authorized.",
+                    "client_id": client_id,
+                    "target": target,
+                }
+
+        plan = self.plan(cleaned_task)
+        return {
+            "status": "completed",
+            "language": language,
+            "task": cleaned_task,
+            "client_id": client_id,
+            "target": target,
+            "input_data": input_data or {},
+            "plan": plan,
+        }
+
+    def rollback(self, component_name: str) -> str:
+        """Roll back a component in the registry if supported."""
+        name = component_name.strip()
+        if not name:
+            return "Component name is required."
+
+        if hasattr(self.registry, "rollback"):
+            result = self.registry.rollback(name)
+            self._record_event({
+                "event": "component_rollback",
+                "component": name,
+                "result": str(result),
+            })
+            return str(result)
+
+        return f"Registry does not implement rollback for '{name}'."
+
     def discover_modules(self) -> list[str]:
         """Discover local Python module candidates without loading them."""
         module_dir = self.root / "modules"
@@ -214,12 +279,11 @@ class OrionEngine:
             f"Registered components: {len(modules)}\n"
             f"Generated components: {generated}\n"
             f"Approved components: {approved}\n"
+            f"Permissions file: {self.policy.path}\n"
             f"Task history: {self.history_file}\n"
-            "Engineering mode: adaptive planning and attack code generation\n"
-            "Execution: generated artifacts are auto-executed"
             "Adaptive planning: enabled\n"
             "Bottleneck detection: enabled\n"
             "Code generation: enabled\n"
-            "Isolated execution: Docker required\n"
+            "Isolated execution: manual approval required\n"
             "Repair attempts: configurable"
         )
