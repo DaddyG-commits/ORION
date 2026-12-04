@@ -20,14 +20,13 @@ BANNER = r'''
 '''
 
 
-def render_header(engine: OrionEngine) -> None:
+def show_header(engine: OrionEngine) -> None:
     console.print(f"[bold cyan]{BANNER}[/bold cyan]")
     console.print(
         Panel(
-            f"[bold green]ORION[/bold green] • adaptive local AI engineering\n"
-            f"AI provider: [cyan]{engine.ai.provider_name}[/cyan] | "
-            f"Model: [cyan]{engine.ai.model}[/cyan] | "
-            f"Components: [cyan]{len(engine.registry.list_modules())}[/cyan]",
+            "[bold green]ORION[/bold green] • adaptive local AI engineering\n"
+            f"Provider: [cyan]{engine.ai.provider_name}[/cyan] | "
+            f"Model: [cyan]{engine.ai.model}[/cyan]",
             border_style="cyan",
         )
     )
@@ -38,52 +37,44 @@ def show_help() -> None:
     table.add_column("Command", style="cyan")
     table.add_column("Description")
 
-    table.add_row("ask <task>", "Send a task to local Ollama")
-    table.add_row("plan <task>", "Create a structured engineering plan")
+    table.add_row("ask <task>", "Ask local Qwen a question")
+    table.add_row("plan <task>", "Generate a structured engineering plan")
     table.add_row(
-        "build <python|go> <filename> <task>",
-        "Generate a component and save it for review",
+        "run <python|go> <task>",
+        "Run the adaptive engineering lifecycle",
+    )
+    table.add_row(
+        "assess <client> <domain> <python|go> <task>",
+        "Run a scope-checked client assessment workflow",
     )
     table.add_row("modules", "List registered components")
-    table.add_row("scan", "Discover local Python modules")
-    table.add_row("status", "Show runtime and engineering status")
-    table.add_row("help", "Display available commands")
+    table.add_row("scan", "Discover local Python module candidates")
+    table.add_row("rollback <component>", "Roll back an integrated component")
+    table.add_row("status", "Display ORION system status")
+    table.add_row("help", "Display this help")
     table.add_row("exit", "Shut down ORION")
 
     console.print(table)
-    console.print(
-        "[dim]You can also enter a natural-language task directly.[/dim]"
-    )
 
 
-def print_plan(plan: dict) -> None:
+def display_result(result: dict) -> None:
+    status = result.get("status", "unknown")
+    color = "green" if status == "completed" else "red"
+
     console.print(
         Panel(
-            plan.get("summary", "Engineering plan"),
-            title="Engineering Assessment",
-            border_style="cyan",
+            json.dumps(result, indent=2, ensure_ascii=False, default=str),
+            title=f"Adaptive Engineering: {status.upper()}",
+            border_style=color,
         )
     )
 
-    for section in ("bottlenecks", "steps", "components_needed", "validation", "assumptions"):
-        items = plan.get(section, [])
 
-        if not items:
-            continue
+def handle(engine: OrionEngine, command: str) -> bool:
+    parts = command.split(maxsplit=4)
+    if not parts:
+        return True
 
-        console.print(f"\n[bold cyan]{section.replace('_', ' ').title()}[/bold cyan]")
-
-        for item in items:
-            if isinstance(item, dict):
-                console.print(
-                    " • " + json.dumps(item, ensure_ascii=False)
-                )
-            else:
-                console.print(f" • {item}")
-
-
-def handle_command(engine: OrionEngine, command: str) -> bool:
-    parts = command.split(maxsplit=3)
     action = parts[0].lower()
 
     if action in {"exit", "quit"}:
@@ -95,19 +86,20 @@ def handle_command(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "status":
-        console.print(Panel(engine.status(), title="Runtime Status"))
+        console.print(Panel(engine.status(), title="System Status"))
         return True
 
     if action == "modules":
         modules = engine.registry.list_modules()
 
         if not modules:
-            console.print("[yellow]No components registered yet.[/yellow]")
+            console.print("[yellow]No components registered.[/yellow]")
             return True
 
-        table = Table(title="Registered Components")
+        table = Table(title="ORION Components")
         table.add_column("Name", style="cyan")
         table.add_column("Language")
+        table.add_column("Version")
         table.add_column("Status")
         table.add_column("Source")
 
@@ -115,6 +107,7 @@ def handle_command(engine: OrionEngine, command: str) -> bool:
             table.add_row(
                 item["name"],
                 str(item.get("language") or "unknown"),
+                str(item.get("version", 1)),
                 str(item.get("status", "unknown")),
                 str(item.get("source", "unknown")),
             )
@@ -123,14 +116,20 @@ def handle_command(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "scan":
-        found = engine.discover_modules()
-        console.print(
-            f"[green]Discovered {len(found)} local module candidate(s).[/green]"
-        )
+        candidates = engine.discover_modules()
+        console.print(f"Discovered {len(candidates)} Python candidate(s).")
 
-        for name in found:
+        for name in candidates:
             console.print(f" • {name}")
 
+        return True
+
+    if action == "rollback":
+        if len(parts) < 2:
+            console.print("[yellow]Usage: rollback <component>[/yellow]")
+            return True
+
+        console.print(engine.rollback(parts[1]))
         return True
 
     if action == "plan":
@@ -141,33 +140,58 @@ def handle_command(engine: OrionEngine, command: str) -> bool:
             return True
 
         plan = engine.plan(task)
-        print_plan(plan)
+        console.print(
+            Panel(
+                json.dumps(plan, indent=2, ensure_ascii=False),
+                title="Engineering Plan",
+                border_style="cyan",
+            )
+        )
         return True
 
-    if action == "build":
-        if len(parts) < 4:
+    if action == "run":
+        if len(parts) < 3:
             console.print(
-                "[yellow]Usage: build <python|go> <filename> <task>[/yellow]"
+                "[yellow]Usage: run <python|go> <task>[/yellow]"
             )
             return True
 
-        language, filename, task = parts[1], parts[2], parts[3]
+        language = parts[1].lower()
+        task = command.split(maxsplit=2)[2]
 
-        output_path = engine.build_component(
+        result = engine.run_adaptive(
+            task,
             language=language,
-            filename=filename,
-            task=task,
+            input_data={"task": task},
+        )
+        display_result(result)
+        return True
+
+    if action == "assess":
+        if len(parts) < 5:
+            console.print(
+                "[yellow]Usage: assess <client> <domain> <python|go> <task>[/yellow]"
+            )
+            return True
+
+        client_id = parts[1]
+        target = parts[2]
+        language = parts[3].lower()
+        task = parts[4]
+
+        result = engine.run_adaptive(
+            task,
+            language=language,
+            input_data={
+                "task": task,
+                "target": target,
+                "client_id": client_id,
+            },
+            client_id=client_id,
+            target=target,
         )
 
-        console.print(
-            Panel(
-                f"Generated component: [cyan]{filename}[/cyan]\n"
-                f"Saved at: [green]{output_path}[/green]\n"
-                "Status: generated; not executed",
-                title="Component Created",
-                border_style="green",
-            )
-        )
+        display_result(result)
         return True
 
     if action == "ask":
@@ -189,14 +213,12 @@ def main() -> None:
     try:
         engine = OrionEngine()
     except Exception as exc:
-        console.print(f"[red]ORION initialization failed: {exc}[/red]")
+        console.print(f"[red]Initialization failed: {exc}[/red]")
         return
 
-    render_header(engine)
+    show_header(engine)
     console.print("[bold green]ORION is ready.[/bold green]")
-    console.print(
-        "[dim]Enter a task or type help to see available commands.[/dim]"
-    )
+    console.print("[dim]Type help to see available commands.[/dim]")
 
     while True:
         try:
@@ -208,7 +230,7 @@ def main() -> None:
                 continue
 
             try:
-                if not handle_command(engine, command):
+                if not handle(engine, command):
                     break
             except Exception as exc:
                 console.print(f"[red]Operation failed: {exc}[/red]")
