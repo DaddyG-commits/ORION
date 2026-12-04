@@ -7,6 +7,7 @@ from typing import Any
 from ai.brain import OllamaBrain
 from builders.go_builder import write_go_source
 from builders.python_builder import write_python_script
+from core.web_assessor import WebBaselineAssessor
 from core.loader import SafeModuleLoader
 from core.permission import ScopePolicy
 from core.registry import ModuleRegistry
