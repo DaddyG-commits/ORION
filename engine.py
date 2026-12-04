@@ -33,6 +33,10 @@ class OrionEngine:
         "dom_sink_inspector",
         "session_hijacker",
         "api_fuzzer",
+        "replayer",
+        "privilege_escalator",
+        "jwt_algorithm_confusion",
+        "live_login_verifier",
     ]
 
     def __init__(self, *, auto_register: bool = True, auto_approve: bool = True) -> None:
@@ -104,9 +108,9 @@ class OrionEngine:
         }
 
         if cookies.get("cookies_seen", 0) > 0 or cookies.get("any_missing_httponly"):
-            selected.append("session_hijacker")
+            selected.extend(["session_hijacker", "live_login_verifier"])
         if "content-security-policy" in missing_headers or report.get("status_code") == 200:
-            selected.append("api_fuzzer")
+            selected.extend(["api_fuzzer", "privilege_escalator", "jwt_algorithm_confusion", "replayer"])
 
         ordered: list[str] = []
         for mod_name in selected:
