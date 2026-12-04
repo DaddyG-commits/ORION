@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from core.permission import ScopePolicy
+from core.permissions import ScopePolicy
 
 
 class RedTeamWebAssessor:
