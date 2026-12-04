@@ -1,136 +1,191 @@
-import ast
-import json
-import re
+from __future__ import annotations
+
 from datetime import datetime, timezone
+from http.cookiejar import CookieJar
+import json
 from pathlib import Path
+import ssl
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 
-def build_midflight_digest(
-    target_url: str,
-    task: str,
-    report: dict[str, Any],
-    chained: dict[str, Any],
-) -> dict[str, Any]:
-    stealth_hits: list[dict[str, Any]] = []
-    stealth_res = chained.get("stealth_ops") or {}
-    for item in stealth_res.get("results") or []:
-        if isinstance(item, dict) and item.get("status") in (200, 301, 302, 401, 403):
-            stealth_hits.append({
-                "path": item.get("path"),
-                "status": item.get("status"),
+SECURITY_HEADERS = (
+    "content-security-policy",
+    "x-frame-options",
+    "x-content-type-options",
+    "strict-transport-security",
+    "referrer-policy",
+    "permissions-policy",
+)
+
+DISCLOSED_HEADERS = (
+    "server",
+    "x-powered-by",
+    "x-aspnet-version",
+    "x-generator",
+    "via",
+)
+
+
+class RedTeamWebAssessor:
+    """HTTP baseline web assessor for ORION scope-authorized targets."""
+
+    def __init__(
+        self,
+        policy: Any = None,
+        *,
+        timeout: float = 10.0,
+        verify_ssl: bool = True,
+        user_agent: str = "ORION-WebAssessor/1.0",
+        reports_dir: Path | str | None = None,
+    ) -> None:
+        self.policy = policy
+        self.timeout = float(timeout)
+        self.verify_ssl = bool(verify_ssl)
+        self.user_agent = user_agent
+        self.reports_dir = Path(reports_dir) if reports_dir is not None else None
+
+    @staticmethod
+    def _normalize_url(target: str) -> str:
+        cleaned = (target or "").strip()
+        if not cleaned:
+            raise ValueError("Target URL or domain is required.")
+        if "://" not in cleaned:
+            cleaned = f"https://{cleaned}"
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid HTTP/HTTPS target: {target}")
+        return cleaned
+
+    def _build_opener(self, cookie_jar: CookieJar) -> Any:
+        ctx = ssl.create_default_context()
+        if not self.verify_ssl:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        return build_opener(HTTPCookieProcessor(cookie_jar))
+
+    @staticmethod
+    def _analyze_cookies(
+        headers_map: dict[str, str],
+        cookie_jar: CookieJar,
+    ) -> dict[str, Any]:
+        cookies_seen = len(cookie_jar)
+        any_missing_httponly = False
+        any_missing_secure = False
+        cookies_info: list[dict[str, Any]] = []
+
+        for cookie in cookie_jar:
+            has_httponly = bool(cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr("httponly"))
+            has_secure = bool(cookie.secure)
+            if not has_httponly:
+                any_missing_httponly = True
+            if not has_secure:
+                any_missing_secure = True
+            cookies_info.append({
+                "name": cookie.name,
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "secure": has_secure,
+                "httponly": has_httponly,
             })
 
-    session_res = chained.get("session_hijacker") or {}
-    session_obj = session_res.get("session") or {}
-    cookies_dict = session_obj.get("cookies") or {}
-    missing_headers = [
-        str(h).lower() for h in (report.get("security_headers_missing") or [])
-    ]
+        set_cookie_raw = headers_map.get("set-cookie", "")
+        if set_cookie_raw and cookies_seen == 0:
+            cookies_seen = 1
+            lower_sc = set_cookie_raw.lower()
+            if "httponly" not in lower_sc:
+                any_missing_httponly = True
+            if "secure" not in lower_sc:
+                any_missing_secure = True
 
-    return {
-        "target": target_url,
-        "task": task,
-        "status_code": report.get("status_code"),
-        "missing_headers": missing_headers,
-        "cookie_posture": report.get("cookie_posture") or {},
-        "captured_cookie_names": list(cookies_dict.keys()),
-        "has_csrf_token": bool(session_res.get("csrf_token")),
-        "interesting_paths": stealth_hits,
-    }
+        return {
+            "cookies_seen": cookies_seen,
+            "any_missing_httponly": any_missing_httponly,
+            "any_missing_secure": any_missing_secure,
+            "cookies": cookies_info,
+        }
 
+    def assess(self, target: str, client_id: str | None = None) -> dict[str, Any]:
+        if self.policy is not None and client_id is not None:
+            if not self.policy.authorize(client_id, target):
+                raise PermissionError(
+                    f"Client '{client_id}' is not authorized for domain '{target}'."
+                )
 
-def should_run_midflight_script(digest: dict[str, Any]) -> bool:
-    cookie_posture = digest.get("cookie_posture") or {}
-    has_cookies = bool(digest.get("captured_cookie_names")) or int(cookie_posture.get("cookies_seen") or 0) > 0
-    has_csrf = bool(digest.get("has_csrf_token"))
-    interesting = digest.get("interesting_paths") or []
+        requested_url = self._normalize_url(target)
+        parsed = urlsplit(requested_url)
+        jar = CookieJar()
+        opener = self._build_opener(jar)
 
-    sensitive_prefixes = ("/admin", "/api", "/auth", "/login", "/dashboard", "/wallet", "/user")
-    has_interesting_path = any(
-        str(p.get("path") or "").lower().startswith(sensitive_prefixes)
-        and p.get("status") in (200, 301, 302, 401, 403)
-        for p in interesting
-        if isinstance(p, dict)
-    )
-    missing_csp = "content-security-policy" in (digest.get("missing_headers") or [])
-
-    return has_cookies or has_csrf or has_interesting_path or missing_csp
-
-
-def run_midflight_custom_probe(
-    engine: Any,
-    client_id: str,
-    target_url: str,
-    task: str,
-    digest: dict[str, Any],
-    *,
-    max_repairs: int = 1,
-) -> dict[str, Any]:
-    checks_dir: Path = Path(engine.root) / "reports" / "custom_checks"
-    checks_dir.mkdir(parents=True, exist_ok=True)
-    parsed = urlsplit(target_url)
-    host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    script_path = checks_dir / f"midflight_{host_slug}_{stamp}.py"
-
-    last_error = ""
-    for attempt in range(max_repairs + 1):
-        prompt = (
-            f"Target: {target_url}\n"
-            f"Client: {client_id}\n"
-            f"Task: {task}\n"
-            f"Findings digest: {json.dumps(digest, default=str)}\n"
-            "Write a self-contained Python module exposing `def run(input_data: dict) -> dict:` "
-            "using standard library (`urllib.request`, `ssl`, `json`) or `httpx` that inspects "
-            "headers, cookie attributes, and observed paths on the target and returns a "
-            "JSON-serializable dict."
+        req = Request(
+            requested_url,
+            headers={
+                "User-Agent": self.user_agent,
+                "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            },
+            method="GET",
         )
-        if last_error:
-            prompt += (
-                f"\nPrevious attempt failed with:\n{last_error}\n"
-                "Fix the code so it parses cleanly and runs without error."
-            )
+
+        status_code: int | None = None
+        final_url = requested_url
+        headers_map: dict[str, str] = {}
+        error_message: str | None = None
 
         try:
-            code = engine.ai.generate_code(
-                task=prompt,
-                language="python",
-                component_name=script_path.stem,
-            )
-            ast.parse(code)
-            script_path.write_text(code, encoding="utf-8")
+            with opener.open(req, timeout=self.timeout) as resp:
+                status_code = getattr(resp, "status", None) or resp.getcode()
+                final_url = resp.geturl() or requested_url
+                for k, v in resp.headers.items():
+                    key_lower = k.lower()
+                    if key_lower in headers_map:
+                        headers_map[key_lower] = f"{headers_map[key_lower]}; {v}"
+                    else:
+                        headers_map[key_lower] = v
+        except HTTPError as exc:
+            status_code = exc.code
+            final_url = exc.geturl() or requested_url
+            if exc.headers is not None:
+                for k, v in exc.headers.items():
+                    key_lower = k.lower()
+                    if key_lower in headers_map:
+                        headers_map[key_lower] = f"{headers_map[key_lower]}; {v}"
+                    else:
+                        headers_map[key_lower] = v
+            error_message = f"HTTP {exc.code}: {exc.reason}"
+        except (URLError, TimeoutError, OSError) as exc:
+            error_message = str(exc)
 
-            ns: dict[str, Any] = {}
-            exec(compile(code, str(script_path), "exec"), ns)
-            runner = ns.get("run")
-            if not callable(runner):
-                raise RuntimeError("Generated mid-flight script missing callable run(input_data).")
+        missing_headers = [
+            hdr for hdr in SECURITY_HEADERS if hdr not in headers_map
+        ]
+        disclosed = {
+            hdr: headers_map[hdr]
+            for hdr in DISCLOSED_HEADERS
+            if hdr in headers_map
+        }
+        cookie_posture = self._analyze_cookies(headers_map, jar)
 
-            raw_output = runner({
-                "target": target_url,
-                "client_id": client_id,
-                "digest": digest,
-            })
-            safe_output = json.loads(
-                json.dumps(
-                    raw_output if isinstance(raw_output, dict) else {"result": raw_output},
-                    default=str,
-                )
-            )
-            return {
-                "status": "completed",
-                "attempts": attempt + 1,
-                "script_path": str(script_path.relative_to(engine.root)),
-                "output": safe_output,
-            }
-        except Exception as exc:
-            last_error = str(exc)
+        report: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "client_id": client_id,
+            "requested_url": requested_url,
+            "target": parsed.netloc,
+            "final_url": final_url,
+            "status_code": status_code,
+            "error": error_message,
+            "security_headers_missing": missing_headers,
+            "disclosed_headers": disclosed,
+            "cookie_posture": cookie_posture,
+            "response_headers": headers_map,
+        }
 
-    return {
-        "status": "failed",
-        "attempts": max_repairs + 1,
-        "script_path": str(script_path.relative_to(engine.root)) if script_path.exists() else None,
-        "error": last_error,
-    }
+        if self.reports_dir is not None:
+            self.reports_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            out_file = self.reports_dir / f"web_assessor_{stamp}.json"
+            out_file.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+            report["report_path"] = str(out_file)
+
+        return report
