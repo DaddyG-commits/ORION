@@ -1,21 +1,33 @@
-from pathlib import Path
+
 import os
 import subprocess
+import tempfile
+from pathlib import Path
 
 
 def validate_go_source(source: str, *, timeout: float = 15.0) -> str:
-    """Validate and format Go source with gofmt; does not compile or execute it."""
-    proc = subprocess.run(
-        ["gofmt"],
-        input=source,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    """Format and validate Go syntax with gofmt; does not execute code."""
+    if not source.strip():
+        raise ValueError("Go source cannot be empty.")
+
+    try:
+        proc = subprocess.run(
+            ["gofmt"],
+            input=source,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("gofmt is not installed or is not on PATH.") from None
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("gofmt validation timed out.") from None
+
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or "gofmt rejected source"
-        raise ValueError(detail)
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise ValueError(detail or "gofmt rejected source.")
+
     return proc.stdout
 
 
@@ -25,11 +37,12 @@ def write_go_source(
     output_dir: Path,
     *,
     overwrite: bool = False,
-    executable: bool = True,
+    executable: bool = False,
     use_gofmt_output: bool = True,
     timeout: float = 15.0,
 ) -> Path:
-    """Validate Go source with gofmt and write it; optionally set +x on POSIX."""
+    """Write formatted Go source atomically."""
+
     if (
         not name.endswith(".go")
         or len(name) <= 3
@@ -40,23 +53,41 @@ def write_go_source(
 
     formatted = validate_go_source(source, timeout=timeout)
     content = formatted if use_gofmt_output else source.rstrip() + "\n"
-    if not content.endswith("\n"):
-        content += "\n"
 
-    target_dir = output_dir.resolve()
+    target_dir = Path(output_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / name
 
-    mode = "w" if overwrite else "x"
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"Refusing to overwrite: {target}")
+
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=".orion-",
+        suffix=".tmp",
+        dir=str(target_dir),
+    )
+
     try:
-        with target.open(mode, encoding="utf-8") as fh:
-            fh.write(content)
-    except FileExistsError:
-        raise FileExistsError(f"Refusing to overwrite existing file: {target}") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            if not content.endswith("\n"):
+                handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"Refusing to overwrite: {target}")
+
+        os.replace(temporary_name, target)
+
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
 
     if executable and os.name == "posix":
-        current_mode = target.stat().st_mode & 0o777
-        # Grant read + execute across user, group, and other while keeping write bits within umask bounds
-        target.chmod(current_mode | 0o555)
+        target.chmod(target.stat().st_mode | 0o111)
 
     return target
