@@ -1,19 +1,26 @@
-
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
 
+def _strip_markdown_fences(source: str) -> str:
+    cleaned = re.sub(r"^\s*```(?:go|golang)?\s*\r?\n?", "", source, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\r?\n?\s*```\s*$", "", cleaned)
+    return cleaned
+
+
 def validate_go_source(source: str, *, timeout: float = 15.0) -> str:
     """Format and validate Go syntax with gofmt; does not execute code."""
-    if not source.strip():
+    cleaned = _strip_markdown_fences(source)
+    if not cleaned.strip():
         raise ValueError("Go source cannot be empty.")
 
     try:
         proc = subprocess.run(
             ["gofmt"],
-            input=source,
+            input=cleaned,
             text=True,
             capture_output=True,
             timeout=timeout,
@@ -52,7 +59,8 @@ def write_go_source(
         raise ValueError("Use a plain filename ending in .go")
 
     formatted = validate_go_source(source, timeout=timeout)
-    content = formatted if use_gofmt_output else source.rstrip() + "\n"
+    cleaned_source = _strip_markdown_fences(source)
+    content = formatted if use_gofmt_output else cleaned_source.rstrip() + "\n"
 
     target_dir = Path(output_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
