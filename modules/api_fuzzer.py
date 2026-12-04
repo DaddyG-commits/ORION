@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-API_FUZZER.PY v8.7 — Senior Red-Team Asynchronous API & IDOR Fuzzer (Elite Red Team Adversarial Edition)
+API_FUZZER.PY v1.0 — Senior Red-Team Asynchronous API & IDOR Fuzzer (Elite Red Team Adversarial Edition)
 Features:
 - 100% Async integration with CognitiveOperator transport and memory
 - Multi-method request support with IDOR/BOLA payload mutation & automated SHA-256 integrity fingerprinting
