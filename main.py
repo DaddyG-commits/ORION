@@ -218,24 +218,50 @@ def handle(engine: OrionEngine, command: str) -> bool:
         report = engine.assess_target(
             client_id=client_id,
             target=target,
+            task=task,
         )
 
-        analysis = engine.ask(
-            "Provide a concise, direct red-team assessment with no preamble or "
-            "reasoning commentary. Use four short sections: "
-            "1. Exposure, 2. Missing Protections, 3. TLS/Cookies/CORS, 4. Fixes.\n\n"
-            + json.dumps(report, indent=2)
-            + "\n\nClient task: "
-            + task
-        )
+        chained = report.get("chained_modules") or {}
+        custom_script = report.get("custom_script")
+        analysis = report.get("analysis")
+
+        if not analysis:
+            analysis = engine.ask(
+                "Provide a concise, direct red-team assessment with no preamble or "
+                "reasoning commentary. Use four short sections: "
+                "1. Exposure, 2. Missing Protections, 3. TLS/Cookies/CORS, 4. Fixes.\n\n"
+                + json.dumps(report, indent=2, default=str)
+                + "\n\nClient task: "
+                + task
+            )
 
         console.print(
             Panel(
-                json.dumps(report, indent=2),
+                json.dumps(report, indent=2, default=str),
                 title="Web Assessment Evidence",
                 border_style="cyan",
             )
         )
+
+        if chained or custom_script:
+            console.print(
+                Panel(
+                    json.dumps(
+                        {
+                            "chained_modules": list(chained.keys()),
+                            "module_statuses": {
+                                k: (v.get("status") if isinstance(v, dict) else "done")
+                                for k, v in chained.items()
+                            },
+                            "custom_script": custom_script,
+                        },
+                        indent=2,
+                        default=str,
+                    ),
+                    title="Chained Modules & Generated Script",
+                    border_style="magenta",
+                )
+            )
 
         console.print(
             Panel(
