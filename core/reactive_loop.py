@@ -13,7 +13,7 @@ def _build_digest(
     report: dict[str, Any],
     chained: dict[str, Any],
 ) -> dict[str, Any]:
-    hits = []
+    hits: list[dict[str, Any]] = []
     for row in (chained.get("stealth_ops") or {}).get("results") or []:
         if isinstance(row, dict) and row.get("status") in (200, 301, 302, 401, 403):
             hits.append({"path": row.get("path"), "status": row.get("status")})
@@ -69,12 +69,12 @@ def run_reactive_probe_with_repair(
         if error_feedback:
             prompt += f"\nPrevious attempt failed with:\n{error_feedback}\nFix the bug."
 
-        code = engine.ai.generate_code(
-            task=prompt,
-            language="python",
-            component_name=script_path.stem,
-        )
         try:
+            code = engine.ai.generate_code(
+                task=prompt,
+                language="python",
+                component_name=script_path.stem,
+            )
             ast.parse(code)
             script_path.write_text(code, encoding="utf-8")
 
@@ -85,11 +85,17 @@ def run_reactive_probe_with_repair(
                 raise RuntimeError("Missing callable run(input_data) function.")
 
             output = runner({"target": target_url, "client_id": client_id, "digest": digest})
+            safe_output = json.loads(
+                json.dumps(
+                    output if isinstance(output, dict) else {"result": output},
+                    default=str,
+                )
+            )
             return {
                 "status": "completed",
                 "attempts": attempt + 1,
                 "script_path": str(script_path.relative_to(engine.root)),
-                "output": output if isinstance(output, dict) else {"result": output},
+                "output": safe_output,
             }
         except Exception as exc:
             error_feedback = str(exc)
