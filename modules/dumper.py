@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DUMPER.PY v8.7 — Mailbox Authentication, Credential Stuffing & Secret Harvesting Module
+DUMPER.PY v1.0 — Mailbox Authentication, Credential Stuffing & Secret Harvesting Module
 """
 import os
 import socket
