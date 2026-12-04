@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-WEBSOCKET_HIJACKER.PY v8.6 — WebSocket & Real-Time Event Stream Auditor
+WEBSOCKET_HIJACKER.PY v1.0 — WebSocket & Real-Time Event Stream Auditor
 """
 import asyncio
 import concurrent.futures
