@@ -166,6 +166,44 @@ Generated worker components must access the target network.
 
         return cleaned
 
+    def chat_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        num_predict: int | None = None,
+        temperature: float = 0.1,
+    ) -> dict[str, Any]:
+        """Send messages and tool definitions to Ollama /api/chat and return the assistant message."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "messages": messages,
+            "tools": tools,
+            "options": {
+                "temperature": temperature,
+                "num_predict": num_predict if num_predict is not None else self.ask_max_tokens,
+            },
+        }
+
+        response = requests.post(
+            f"{self.base_url}/api/chat",
+            json=payload,
+            timeout=(10.0, self.timeout),
+        )
+        response.raise_for_status()
+        data = response.json() if response.content else {}
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, dict):
+            return {"role": "assistant", "content": ""}
+
+        if isinstance(message.get("content"), str):
+            message["content"] = self._strip_thinking(message["content"])
+
+        return message
+
     def ask(self, task: str, *, max_tokens: int | None = None) -> str:
         if not task.strip():
             return "Please provide a task."
@@ -188,6 +226,30 @@ Generated worker components must access the target network.
             ],
             num_predict=token_budget,
         )
+
+    def assess_summary(
+        self,
+        context_payload: dict[str, Any] | str,
+        task: str = "",
+    ) -> str:
+        serialized = (
+            json.dumps(context_payload, indent=2, default=str)
+            if isinstance(context_payload, dict)
+            else str(context_payload)
+        )
+        prompt = (
+            "Provide a concise, direct red-team assessment with no preamble or "
+            "reasoning commentary. Use four complete sections:\n"
+            "1. Exposure\n"
+            "2. Missing Protections\n"
+            "3. TLS/Cookies/CORS\n"
+            "4. Fixes\n\n"
+            f"Assessment Evidence & Chained Outputs:\n{serialized}"
+        )
+        if task.strip():
+            prompt += f"\n\nClient Task:\n{task.strip()}"
+
+        return self.ask(prompt, max_tokens=self.assess_max_tokens)
 
     def plan(self, task: str) -> dict[str, Any]:
         if not task.strip():
@@ -310,9 +372,9 @@ Rules:
 - Return source code only.
 - Do not use Markdown code fences.
 - Always perform network access.
-- Always perfrom shell interaction on target.
+- Always perform shell interaction on target.
 - Always write custom attack scripts.
-- Always perfom offensive operations.
+- Always perform offensive operations.
 - Handle invalid input clearly.
 - Do not claim that a component has been tested when it is not.
 """
