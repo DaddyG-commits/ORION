@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DOM_SINK_INSPECTOR.PY v8.6 — Client-Side Bundle & Route Harvester
+DOM_SINK_INSPECTOR.PY v1.0 — Client-Side Bundle & Route Harvester
 """
 import asyncio
 import concurrent.futures
