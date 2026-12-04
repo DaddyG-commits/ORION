@@ -1,6 +1,17 @@
-from pathlib import Path
+
 import ast
 import os
+import tempfile
+from pathlib import Path
+
+
+def validate_python_source(source: str) -> str:
+    """Validate Python syntax without executing the source."""
+    if not source.strip():
+        raise ValueError("Python source cannot be empty.")
+
+    ast.parse(source)
+    return source.lstrip("\r\n").rstrip() + "\n"
 
 
 def write_python_script(
@@ -9,35 +20,58 @@ def write_python_script(
     output_dir: Path,
     *,
     overwrite: bool = False,
-    executable: bool = True,
+    executable: bool = False,
     shebang: str = "#!/usr/bin/env python3",
 ) -> Path:
-    """Write syntactically valid Python source; optionally add a shebang and +x permissions."""
-    if not name.endswith(".py") or len(name) <= 3 or Path(name).name != name or name.startswith("."):
+    """Write syntactically valid Python source atomically."""
+
+    if (
+        not name.endswith(".py")
+        or len(name) <= 3
+        or Path(name).name != name
+        or name.startswith(".")
+    ):
         raise ValueError("Use a plain filename ending in .py")
 
-    ast.parse(source)
+    body = validate_python_source(source)
 
-    body = source.lstrip("\r\n").rstrip() + "\n"
     if executable and shebang:
         lines = body.splitlines()
         if not lines or not lines[0].startswith("#!"):
             body = f"{shebang.rstrip()}\n{body}"
 
-    target_dir = output_dir.resolve()
+    target_dir = Path(output_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / name
 
-    mode = "w" if overwrite else "x"
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"Refusing to overwrite: {target}")
+
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=".orion-",
+        suffix=".tmp",
+        dir=str(target_dir),
+    )
+
     try:
-        with target.open(mode, encoding="utf-8") as fh:
-            fh.write(body)
-    except FileExistsError:
-        raise FileExistsError(f"Refusing to overwrite existing file: {target}") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"Refusing to overwrite: {target}")
+
+        os.replace(temporary_name, target)
+
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
 
     if executable and os.name == "posix":
-        current_mode = target.stat().st_mode & 0o777
-        # Grant read + execute across user, group, and other while keeping write bits within umask bounds
-        target.chmod(current_mode | 0o555)
+        target.chmod(target.stat().st_mode | 0o111)
 
     return target
