@@ -13,6 +13,7 @@ import sys
 import os
 import hashlib
 import asyncio
+from typing import Any
 
 # Import centralized framework telemetry, immutable loot persistence, Telegram notifier, and behavioral mimicry
 from modules.loot_logger import save_session_loot
@@ -238,6 +239,42 @@ def harvest_private_keys(target_source_data="", target_context="https://example.
 async def harvest_keys(target_source_data="", target_context="https://example.com"):
     """Proper asynchronous wrapper for CognitiveOperator and main orchestrator integration."""
     return harvest_private_keys(target_source_data, target_context)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for keyharvester."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    source_data = (
+        payload.get("data")
+        or payload.get("content")
+        or payload.get("text")
+        or payload.get("source_data")
+        or ""
+    )
+    context = str(
+        payload.get("target")
+        or payload.get("context")
+        or payload.get("target_context")
+        or "https://example.com"
+    ).strip()
+
+    if not source_data:
+        return {
+            "status": "skipped",
+            "module": "keyharvester",
+            "reason": "No 'data', 'content', 'text', or 'source_data' provided in input_data.",
+            "findings": [],
+        }
+
+    findings = harvest_private_keys(str(source_data), context)
+    return {
+        "status": "completed",
+        "module": "keyharvester",
+        "context": context,
+        "count": len(findings),
+        "findings": findings,
+    }
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
