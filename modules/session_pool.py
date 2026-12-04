@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SESSION_POOL.PY v8.8 — Persistent Session & Cookie Jar Pool
+SESSION_POOL.PY v1.0 — Persistent Session & Cookie Jar Pool
 """
 import asyncio
 import logging
