@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-KEYHARVESTER.PY v8.8 — Active Cryptographic Secret & Artifact Discovery Engine (WAF Hardened)
+KEYHARVESTER.PY v1.0 — Active Cryptographic Secret & Artifact Discovery Engine (WAF Hardened)
 Features:
 - Live unredacted extraction of EVM private keys, Bitcoin WIFs, and BIP39 seed phrases with behavioral jitter & WAF evasion
 - Direct on-screen terminal streaming of harvested raw secrets and API tokens
