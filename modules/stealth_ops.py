@@ -7,13 +7,49 @@ import hashlib
 import inspect
 import sys
 import time
+from typing import Any
 from urllib.parse import urlparse
+
+import httpx
 
 from modules.behavioral_mimic import apply_behavioral_jitter
 from modules.loot_logger import save_session_loot
 from modules.telegram_notifier import send_telegram_alert
 from modules.telemetry import stream_proof
-from modules.transport import SecureTransport
+
+try:
+    from modules.transport import SecureTransport as _ExternalSecureTransport
+except ImportError:
+    _ExternalSecureTransport = None
+
+
+class _FallbackSecureTransport:
+    """Lightweight HTTP transport fallback when modules.transport is not present."""
+
+    def __init__(self, base_url: str, timeout: float = 10.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client = httpx.Client(
+            verify=False,
+            follow_redirects=True,
+            timeout=timeout,
+        )
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+    ) -> tuple[int, dict[str, str], str]:
+        clean_path = path if str(path).startswith("/") else f"/{path}"
+        url = f"{self.base_url}{clean_path}"
+        resp = self._client.request(method.upper(), url, json=payload if payload is not None else None)
+        return resp.status_code, dict(resp.headers), resp.text
+
+    def close(self) -> None:
+        self._client.close()
+
+
+SecureTransport = _ExternalSecureTransport or _FallbackSecureTransport
 
 COLORS = {
     "RED": "\033[91m",
@@ -251,6 +287,56 @@ async def run_stealth_engine(target_host, paths_to_probe=None, persist_on_signal
     )
     terminal(f"    Paths probed : {len(results)}")
     return results
+
+
+def _run_async_coro(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for stealth_ops."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    target = str(
+        payload.get("target")
+        or payload.get("target_host")
+        or payload.get("target_url")
+        or payload.get("url")
+        or ""
+    ).strip()
+
+    if not target:
+        return {
+            "status": "skipped",
+            "module": "stealth_ops",
+            "reason": "No 'target' or 'target_host' provided in input_data.",
+        }
+
+    paths = payload.get("paths") or payload.get("paths_to_probe")
+    if isinstance(paths, str):
+        paths = [p.strip() for p in paths.split(",") if p.strip()]
+    elif not isinstance(paths, list):
+        paths = None
+
+    persist = bool(payload.get("persist_on_signal", False))
+    findings = _run_async_coro(
+        run_stealth_engine(target, paths_to_probe=paths, persist_on_signal=persist)
+    )
+    return {
+        "status": "completed",
+        "module": "stealth_ops",
+        "target": target,
+        "results": findings,
+    }
 
 
 if __name__ == "__main__":
