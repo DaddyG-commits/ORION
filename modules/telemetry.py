@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TELEMETRY.PY v8.8 — Live Offensive Streamer & Filtered Loot Exfiltration Handler
+TELEMETRY.PY v1.0 — Live Offensive Streamer & Filtered Loot Exfiltration Handler
 """
 import asyncio
 import json
