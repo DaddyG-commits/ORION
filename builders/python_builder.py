@@ -1,17 +1,24 @@
-
 import ast
 import os
+import re
 import tempfile
 from pathlib import Path
 
 
+def _strip_markdown_fences(source: str) -> str:
+    cleaned = re.sub(r"^\s*```(?:python|py)?\s*\r?\n?", "", source, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\r?\n?\s*```\s*$", "", cleaned)
+    return cleaned
+
+
 def validate_python_source(source: str) -> str:
     """Validate Python syntax without executing the source."""
-    if not source.strip():
+    cleaned = _strip_markdown_fences(source)
+    if not cleaned.strip():
         raise ValueError("Python source cannot be empty.")
 
-    ast.parse(source)
-    return source.lstrip("\r\n").rstrip() + "\n"
+    ast.parse(cleaned)
+    return cleaned.lstrip("\r\n").rstrip() + "\n"
 
 
 def write_python_script(
