@@ -3,11 +3,13 @@
 WEBSOCKET_HIJACKER.PY v8.6 — WebSocket & Real-Time Event Stream Auditor
 """
 import asyncio
+import concurrent.futures
 import hashlib
 import inspect
 import json
 import ssl
 import sys
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import websockets
@@ -183,6 +185,57 @@ async def audit_websocket(target_ws_url, auth_cookie=None, custom_payloads=None)
 async def run_websocket_audit(target_ws_url, auth_cookie=None, custom_payloads=None):
     """Compatibility wrapper for CognitiveOperator."""
     return await audit_websocket(target_ws_url, auth_cookie, custom_payloads)
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for websocket_hijacker."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    target = str(
+        payload.get("target")
+        or payload.get("ws_url")
+        or payload.get("target_ws_url")
+        or payload.get("url")
+        or ""
+    ).strip()
+
+    if not target:
+        return {
+            "status": "skipped",
+            "module": "websocket_hijacker",
+            "reason": "No 'target', 'ws_url', or 'url' provided in input_data.",
+        }
+
+    auth_cookie = payload.get("auth_cookie") or payload.get("cookie")
+    custom_payloads = payload.get("payloads") or payload.get("custom_payloads")
+    if isinstance(custom_payloads, list):
+        custom_payloads = [
+            item if isinstance(item, str) else json.dumps(item) for item in custom_payloads
+        ]
+    else:
+        custom_payloads = None
+
+    captured = _run_coro_sync(
+        run_websocket_audit(target, auth_cookie=auth_cookie, custom_payloads=custom_payloads)
+    )
+    return {
+        "status": "completed",
+        "module": "websocket_hijacker",
+        "target": target,
+        "captured_count": len(captured) if isinstance(captured, list) else 0,
+        "frames": captured,
+    }
 
 
 if __name__ == "__main__":
