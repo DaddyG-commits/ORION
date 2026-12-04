@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BRUTEDOG LOOT LOGGER v8.6 — Artifact & Response Persistence Module
+BRUTEDOG LOOT LOGGER v1.0 — Artifact & Response Persistence Module
 """
 import asyncio
 from datetime import datetime
