@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BEHAVIORAL_MIMIC.PY v8.6 — Pacing Jitter, Client Hints & Browser Fallback Helper
+BEHAVIORAL_MIMIC.PY v1.0 — Pacing Jitter, Client Hints & Browser Fallback Helper
 """
 import asyncio
 import concurrent.futures
