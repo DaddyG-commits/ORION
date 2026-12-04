@@ -3,6 +3,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ai.brain import OllamaBrain
 from builders.go_builder import write_go_source
@@ -25,6 +26,13 @@ except ImportError:
 
 class OrionEngine:
     """Central coordinator for ORION's adaptive engineering and assessment workflow."""
+
+    CHAINABLE_ASSESSMENT_MODULES = [
+        "stealth_ops",
+        "dom_sink_inspector",
+        "session_hijacker",
+        "api_fuzzer",
+    ]
 
     def __init__(self, *, auto_register: bool = True, auto_approve: bool = True) -> None:
         self.root = Path(__file__).resolve().parent
@@ -49,6 +57,9 @@ class OrionEngine:
 
         self.generated_dir = self.root / "generated"
         self.generated_dir.mkdir(parents=True, exist_ok=True)
+
+        self.custom_checks_dir = self.root / "reports" / "custom_checks"
+        self.custom_checks_dir.mkdir(parents=True, exist_ok=True)
 
         self.history_file = self.root / "logs" / "task_history.jsonl"
         self.history_file.parent.mkdir(parents=True, exist_ok=True)
@@ -76,8 +87,155 @@ class OrionEngine:
         })
         return allowed
 
-    def assess_target(self, client_id: str, target: str) -> dict[str, Any]:
-        """Run a scope-checked red-team assessment against an authorized domain."""
+    def _normalize_target_url(self, target: str) -> str:
+        raw = (target or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw:
+            return f"https://{raw}"
+        return raw
+
+    def _select_chain_modules(self, report: dict[str, Any]) -> list[str]:
+        selected = ["stealth_ops", "dom_sink_inspector"]
+        cookies = report.get("cookie_posture") or {}
+        missing_headers = {
+            str(h).lower() for h in (report.get("security_headers_missing") or [])
+        }
+
+        if cookies.get("cookies_seen", 0) > 0 or cookies.get("any_missing_httponly"):
+            selected.append("session_hijacker")
+        if "content-security-policy" in missing_headers or report.get("status_code") == 200:
+            selected.append("api_fuzzer")
+
+        ordered: list[str] = []
+        for mod_name in selected:
+            if mod_name in self.CHAINABLE_ASSESSMENT_MODULES and mod_name not in ordered:
+                record = self.registry.get(mod_name)
+                if record and record.get("approved", False):
+                    ordered.append(mod_name)
+        return ordered
+
+    def _generate_custom_check_script(
+        self,
+        client_id: str,
+        target_url: str,
+        task: str,
+        report: dict[str, Any],
+    ) -> Path:
+        parsed = urlsplit(target_url)
+        host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        script_path = self.custom_checks_dir / f"check_{host_slug}_{stamp}.py"
+
+        missing_headers = sorted(report.get("security_headers_missing") or [])
+        script_code = f'''#!/usr/bin/env python3
+"""
+Custom verification script for client={client_id} target={target_url}
+Task: {task}
+"""
+import json
+import sys
+import httpx
+
+TARGET_URL = {target_url!r}
+EXPECTED_MISSING_HEADERS = {missing_headers!r}
+
+
+def run(input_data: dict[str, object] | None = None) -> dict[str, object]:
+    url = str((input_data or {{}}).get("target") or TARGET_URL)
+    if not url.startswith(("http://", "https://")):
+        url = f"https://{{url}}"
+
+    with httpx.Client(verify=True, timeout=10.0, follow_redirects=True) as client:
+        resp = client.get(url)
+
+    headers_lower = {{k.lower(): v for k, v in resp.headers.items()}}
+    set_cookies = (
+        resp.headers.get_list("set-cookie")
+        if hasattr(resp.headers, "get_list")
+        else []
+    )
+    still_missing = [h for h in EXPECTED_MISSING_HEADERS if h.lower() not in headers_lower]
+    cookies = [
+        {{
+            "index": idx,
+            "secure": "secure" in c.lower(),
+            "httponly": "httponly" in c.lower(),
+        }}
+        for idx, c in enumerate(set_cookies, 1)
+    ]
+    return {{
+        "status": "completed",
+        "target": url,
+        "http_status": resp.status_code,
+        "still_missing_headers": still_missing,
+        "cookies": cookies,
+    }}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(), indent=2))
+    sys.exit(0)
+'''
+        script_path.write_text(script_code, encoding="utf-8")
+        return script_path
+
+    def _synthesize_assessment_analysis(
+        self,
+        client_id: str,
+        target_url: str,
+        task: str,
+        report: dict[str, Any],
+        chained_results: dict[str, Any],
+        custom_script_rel: str,
+    ) -> str:
+        if not hasattr(self.ai, "ask"):
+            return ""
+
+        compact_context = {
+            "client_id": client_id,
+            "target": target_url,
+            "task": task,
+            "status_code": report.get("status_code"),
+            "tls_details": report.get("tls_details"),
+            "security_headers_present": report.get("security_headers_present"),
+            "security_headers_missing": report.get("security_headers_missing"),
+            "disclosed_headers": report.get("disclosed_headers"),
+            "cookie_posture": report.get("cookie_posture"),
+            "chained_modules_ran": list(chained_results.keys()),
+            "chained_statuses": {
+                k: (v.get("status") if isinstance(v, dict) else "done")
+                for k, v in chained_results.items()
+            },
+            "custom_script": custom_script_rel,
+        }
+
+        prompt = (
+            "Provide a concise, direct red-team assessment in four short sections:\n"
+            "1. Exposure\n"
+            "2. Missing Protections\n"
+            "3. TLS/Cookies/CORS\n"
+            "4. Fixes\n"
+            "Keep each section brief and finish all four sections.\n\n"
+            f"Evidence:\n{json.dumps(compact_context, indent=2)}"
+        )
+
+        try:
+            return self.ai.ask(prompt)
+        except Exception as exc:
+            return f"Analysis error: {exc}"
+
+    def assess_target(
+        self,
+        client_id: str,
+        target: str,
+        task: str = "full web assessment",
+        *,
+        chain_modules: bool = True,
+        generate_script: bool = True,
+        analyze: bool = True,
+    ) -> dict[str, Any]:
+        """Run a scope-checked red-team assessment, chain modules, and generate a check script."""
         if not self.authorize_client_domain(client_id, target):
             self._record_event({
                 "event": "assessment_denied",
@@ -99,13 +257,66 @@ class OrionEngine:
             })
             raise
 
+        target_url = self._normalize_target_url(report.get("requested_url") or target)
+        chained_results: dict[str, Any] = {}
+        custom_script_rel: str | None = None
+
+        if chain_modules:
+            for mod_name in self._select_chain_modules(report):
+                try:
+                    chained_results[mod_name] = self.execute_module(
+                        mod_name,
+                        {
+                            "client_id": client_id,
+                            "target": target_url,
+                            "base_url": target_url,
+                            "task": task,
+                            "evidence": report,
+                        },
+                    )
+                except Exception as exc:
+                    chained_results[mod_name] = {
+                        "status": "error",
+                        "module": mod_name,
+                        "error": str(exc),
+                    }
+
+        if generate_script:
+            script_path = self._generate_custom_check_script(
+                client_id, target_url, task, report
+            )
+            custom_script_rel = str(script_path.relative_to(self.root))
+
+        analysis = (
+            self._synthesize_assessment_analysis(
+                client_id,
+                target_url,
+                task,
+                report,
+                chained_results,
+                custom_script_rel or "",
+            )
+            if analyze
+            else ""
+        )
+
+        enriched_report = {
+            **report,
+            "task": task,
+            "chained_modules": chained_results,
+            "custom_script": custom_script_rel,
+            "analysis": analysis,
+        }
+
         self._record_event({
             "event": "assessment_completed",
             "client_id": client_id,
             "target": report.get("target", target),
-            "report": report,
+            "chained_modules": list(chained_results.keys()),
+            "custom_script": custom_script_rel,
+            "report": enriched_report,
         })
-        return report
+        return enriched_report
 
     def ask(self, task: str) -> str:
         task = task.strip()
