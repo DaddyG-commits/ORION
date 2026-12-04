@@ -3,9 +3,11 @@
 DOM_SINK_INSPECTOR.PY v8.6 — Client-Side Bundle & Route Harvester
 """
 import asyncio
+import concurrent.futures
 import hashlib
 import re
 import sys
+from typing import Any
 from urllib.parse import urljoin
 import urllib.request
 
@@ -111,6 +113,49 @@ async def inspect_dom_sinks(target_or_content=None, details=None, source_label="
         "target": target_ctx,
         "routes": routes,
         "secrets": secrets,
+    }
+
+
+def _run_coro_sync(coro):
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    return asyncio.run(coro)
+
+
+def run(input_data: dict[str, Any]) -> dict[str, Any]:
+    """ORION worker entry point for dom_sink_inspector."""
+    payload = input_data if isinstance(input_data, dict) else {}
+    raw_input = payload.get("content") or payload.get("bundle") or payload.get("target") or payload.get("url")
+    source_label = str(payload.get("source_label") or payload.get("endpoint") or "bundle.js")
+
+    if not raw_input:
+        return {
+            "status": "skipped",
+            "module": "dom_sink_inspector",
+            "reason": "No 'content', 'bundle', 'target', or 'url' provided in input_data.",
+        }
+
+    result = _run_coro_sync(
+        inspect_dom_sinks(
+            target_or_content=raw_input,
+            source_label=source_label,
+            endpoint=payload.get("endpoint"),
+        )
+    )
+    if isinstance(result, dict):
+        result.setdefault("module", "dom_sink_inspector")
+        return result
+
+    return {
+        "status": "completed",
+        "module": "dom_sink_inspector",
+        "result": result,
     }
 
 
