@@ -24,6 +24,9 @@ class OllamaBrain:
         self.timeout = float(
             os.getenv("ORION_OLLAMA_TIMEOUT", "240")
         )
+        self.chunk_timeout = float(
+            os.getenv("ORION_OLLAMA_CHUNK_TIMEOUT", "90")
+        )
         self.keep_alive = os.getenv("ORION_OLLAMA_KEEP_ALIVE", "15m")
         self.ask_max_tokens = int(os.getenv("ORION_ASK_MAX_TOKENS", "512"))
         self.assess_max_tokens = int(os.getenv("ORION_ASSESS_MAX_TOKENS", "1152"))
@@ -99,7 +102,7 @@ Generated worker components must access the target network.
     ) -> str:
         payload: dict[str, Any] = {
             "model": self.model,
-            "stream": False,
+            "stream": True,
             "think": False,
             "keep_alive": self.keep_alive,
             "messages": messages,
@@ -109,15 +112,31 @@ Generated worker components must access the target network.
             },
         }
 
-        response = requests.post(
+        chunks: list[str] = []
+
+        with requests.post(
             f"{self.base_url}/api/chat",
             json=payload,
-            timeout=(10.0, self.timeout),
-        )
-        response.raise_for_status()
+            stream=True,
+            timeout=(10.0, self.chunk_timeout),
+        ) as response:
+            response.raise_for_status()
 
-        raw_content = response.json().get("message", {}).get("content")
-        if not isinstance(raw_content, str) or not raw_content.strip():
+            for raw_line in response.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+
+                data = json.loads(raw_line)
+                msg = data.get("message") or {}
+                piece = msg.get("content")
+                if isinstance(piece, str) and piece:
+                    chunks.append(piece)
+
+                if data.get("done"):
+                    break
+
+        raw_content = "".join(chunks).strip()
+        if not raw_content:
             raise RuntimeError("Ollama returned an empty response.")
 
         cleaned = self._strip_thinking(raw_content)
