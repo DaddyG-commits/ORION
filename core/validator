@@ -1,0 +1,132 @@
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+class ComponentValidator:
+    """Validates source and runs components inside restricted Docker workers."""
+
+    PYTHON_IMAGE = os.getenv("ORION_PYTHON_IMAGE", "python:3.12-slim")
+    GO_IMAGE = os.getenv("ORION_GO_IMAGE", "golang:1.24-alpine")
+
+    def validate(self, language: str, source: str) -> str:
+        if not source.strip():
+            raise ValueError("Generated source is empty.")
+
+        if language == "python":
+            ast.parse(source)
+            return "syntax_validated"
+
+        if language == "go":
+            proc = subprocess.run(
+                ["gofmt"],
+                input=source,
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode:
+                raise ValueError(proc.stderr.strip() or "gofmt failed.")
+            return "gofmt_validated"
+
+        raise ValueError("Unsupported component language.")
+
+    def _docker_base(self, image: str, source_path: Path) -> list[str]:
+        if not shutil.which("docker"):
+            raise RuntimeError(
+                "Docker is required for isolated component execution."
+            )
+
+        if not source_path.is_file():
+            raise FileNotFoundError(source_path)
+
+        return [
+            "docker", "run", "--rm", "-i",
+            "--network", "none",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,nosuid,size=64m",
+            "--memory", "256m",
+            "--cpus", "0.5",
+            "--pids-limit", "64",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "0:0",
+            "--mount",
+            f"type=bind,src={source_path.resolve()},dst=/work/component,readonly",
+            image,
+        ]
+
+    def execute(
+        self,
+        language: str,
+        source_path: Path,
+        input_data: dict[str, Any] | None = None,
+        timeout: int = 30,
+    ) -> dict[str, Any]:
+        """Execute one component in a network-disabled Docker worker."""
+        payload = json.dumps(input_data or {})
+
+        if language == "python":
+            wrapper = (
+                "import importlib.util,json,sys;"
+                "s=importlib.util.spec_from_file_location('worker','/work/component');"
+                "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+                "f=getattr(m,'run',None);"
+                "assert callable(f),'Component must define run(input_data)';"
+                "r=f(json.load(sys.stdin));"
+                "assert isinstance(r,dict),'run() must return a dictionary';"
+                "json.dump(r,sys.stdout)"
+            )
+
+            command = self._docker_base(
+                self.PYTHON_IMAGE, source_path
+            ) + ["python", "-I", "-c", wrapper]
+
+        elif language == "go":
+            command = self._docker_base(
+                self.GO_IMAGE, source_path
+            ) + [
+                "sh", "-c",
+                "GOTOOLCHAIN=local GOPROXY=off "
+                "GOCACHE=/tmp/gocache GO111MODULE=off "
+                "go run /work/component",
+            ]
+
+        else:
+            raise ValueError("Unsupported component language.")
+
+        try:
+            proc = subprocess.run(
+                command,
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(
+                f"Component exceeded its {timeout}-second execution limit."
+            ) from None
+
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(detail or "Component execution failed.")
+
+        try:
+            result = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError(
+                "Component did not return valid JSON."
+            ) from None
+
+        if not isinstance(result, dict):
+            raise RuntimeError("Component output must be a JSON object.")
+
+        return result
