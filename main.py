@@ -44,11 +44,16 @@ def show_help() -> None:
         "Run adaptive code generation, testing and integration",
     )
     table.add_row(
+        "exec <module> [json]",
+        "Execute a registered module's run(input_data) function",
+    )
+    table.add_row(
         "assess <client> <target> <task>",
         "Run a scope-checked red-team web assessment",
     )
     table.add_row("modules", "List registered components")
     table.add_row("scan", "Discover local Python modules")
+    table.add_row("sync", "Auto-register and approve modules in modules/")
     table.add_row("rollback <component>", "Roll back an integrated component")
     table.add_row("status", "Display system status")
     table.add_row("help", "Display available commands")
@@ -122,6 +127,38 @@ def handle(engine: OrionEngine, command: str) -> bool:
         for name in candidates:
             console.print(f" • {name}")
 
+        return True
+
+    if action == "sync":
+        synced = engine.sync_modules(approve=True)
+        console.print(f"Synced and approved {len(synced)} module(s).")
+        for name in synced:
+            console.print(f" • {name}")
+        return True
+
+    if action == "exec":
+        if len(parts) < 2:
+            console.print("[yellow]Usage: exec <module> [json_input][/yellow]")
+            return True
+
+        module_name = parts[1]
+        raw_json = command.split(maxsplit=2)[2].strip() if len(command.split(maxsplit=2)) > 2 else ""
+        input_data: dict = {}
+
+        if raw_json:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON input for exec must be a JSON object.")
+            input_data = parsed
+
+        output = engine.execute_module(module_name, input_data)
+        console.print(
+            Panel(
+                json.dumps(output, indent=2, ensure_ascii=False, default=str),
+                title=f"Module Output: {module_name}",
+                border_style="green",
+            )
+        )
         return True
 
     if action == "rollback":
