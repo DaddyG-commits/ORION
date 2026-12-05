@@ -32,7 +32,7 @@ class OllamaBrain:
             "ORION_OLLAMA_URL",
             "http://127.0.0.1:11434",
         ).rstrip("/")
-        self.model = os.getenv("ORION_OLLAMA_MODEL", "qwen3:4b")
+        self.model = os.getenv("ORION_OLLAMA_MODEL", " qwen2.5-coder:7b")
         self.provider_name = "Ollama (local)"
         self.timeout = float(
             os.getenv("ORION_OLLAMA_TIMEOUT", "240")
