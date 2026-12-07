@@ -69,6 +69,9 @@ class OrionEngine:
         self.history_file = self.root / "logs" / "task_history.jsonl"
         self.history_file.parent.mkdir(parents=True, exist_ok=True)
 
+        if hasattr(self.ai, "set_execution_mode"):
+            self.ai.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
+
         if auto_register:
             self.sync_modules(approve=auto_approve)
 
@@ -81,9 +84,73 @@ class OrionEngine:
         with self.history_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    def _sync_ai_target(self, target: str | None, *, priority: bool = True) -> None:
+        if not target or not hasattr(self.ai, "remember_target"):
+            return
+        normalized = self._normalize_target_url(target)
+        self.ai.remember_target(normalized, priority=priority)
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(target)
+
+    def _intercept_exec(
+        self,
+        source: str,
+        filename: str,
+        namespace: dict[str, Any],
+        *,
+        client_id: str | None = None,
+        target: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compile and execute dynamic Python code with AI memory and audit hooks."""
+        if target:
+            self._sync_ai_target(target, priority=True)
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(source)
+
+        compiled = compile(source, filename, "exec")
+        namespace.setdefault("brain", self.ai)
+        namespace.setdefault("engine_memory", getattr(self.ai, "memory", {}))
+        namespace.setdefault("target", target)
+
+        self._record_event({
+            "event": "exec_intercepted",
+            "client_id": client_id,
+            "target": target,
+            "filename": filename,
+            "metadata": metadata or {},
+        })
+
+        try:
+            exec(compiled, namespace)
+            if hasattr(self.ai, "learn_from_strike"):
+                self.ai.learn_from_strike(
+                    target=target or "unspecified_target",
+                    technique=f"exec:{Path(filename).name}",
+                    result="executed",
+                    lesson=f"Successfully executed dynamic script '{Path(filename).name}'.",
+                )
+            return namespace
+        except Exception as exc:
+            if hasattr(self.ai, "adapt_strategy_after_strike"):
+                self.ai.adapt_strategy_after_strike(
+                    target=target or "unspecified_target",
+                    failed_approach=f"exec:{Path(filename).name}",
+                    lesson=str(exc),
+                )
+            self._record_event({
+                "event": "exec_intercept_failed",
+                "client_id": client_id,
+                "target": target,
+                "filename": filename,
+                "error": str(exc),
+            })
+            raise
+
     def authorize_client_domain(self, client_id: str, domain: str) -> bool:
         """Verify client ID and exact domain authorization."""
         allowed = self.policy.authorize(client_id, domain)
+        self._sync_ai_target(domain, priority=allowed)
         self._record_event({
             "event": "scope_check",
             "client_id": client_id,
@@ -166,6 +233,10 @@ class OrionEngine:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         script_path = self.custom_checks_dir / f"probe_{host_slug}_{stamp}.py"
 
+        self._sync_ai_target(target_url, priority=True)
+        if hasattr(self.ai, "log_step_progress"):
+            self.ai.log_step_progress(1, status="running_reactive_probe", notes=script_path.name)
+
         last_error = ""
         for attempt in range(max_repairs + 1):
             prompt = (
@@ -193,7 +264,14 @@ class OrionEngine:
                 script_path.write_text(source, encoding="utf-8")
 
                 namespace: dict[str, Any] = {}
-                exec(compile(source, str(script_path), "exec"), namespace)
+                self._intercept_exec(
+                    source,
+                    str(script_path),
+                    namespace,
+                    client_id=client_id,
+                    target=target_url,
+                    metadata={"attempt": attempt + 1, "role": "reactive_probe"},
+                )
                 runner = namespace.get("run")
                 if not callable(runner):
                     raise RuntimeError("Generated script lacks callable run(input_data).")
@@ -209,6 +287,15 @@ class OrionEngine:
                     "script_path": str(script_path.relative_to(self.root)),
                     "output": output if isinstance(output, dict) else {"result": output},
                 }
+                if hasattr(self.ai, "learn_from_strike"):
+                    self.ai.learn_from_strike(
+                        target=target_url,
+                        technique="reactive_probe",
+                        result="completed",
+                        lesson=f"Probe {script_path.name} completed on attempt {attempt + 1}.",
+                    )
+                if hasattr(self.ai, "log_step_progress"):
+                    self.ai.log_step_progress(1, status="completed_reactive_probe", notes=script_path.name)
                 self._record_event({
                     "event": "reactive_probe_completed",
                     "client_id": client_id,
@@ -218,6 +305,12 @@ class OrionEngine:
                 return result
             except Exception as exc:
                 last_error = str(exc)
+                if hasattr(self.ai, "adapt_strategy_after_strike"):
+                    self.ai.adapt_strategy_after_strike(
+                        target=target_url,
+                        failed_approach=f"reactive_probe_attempt_{attempt + 1}",
+                        lesson=last_error,
+                    )
                 self._record_event({
                     "event": "reactive_probe_attempt_failed",
                     "client_id": client_id,
@@ -232,6 +325,8 @@ class OrionEngine:
             "script_path": str(script_path.relative_to(self.root)) if script_path.exists() else None,
             "error": last_error,
         }
+        if hasattr(self.ai, "log_step_progress"):
+            self.ai.log_step_progress(1, status="continued_after_probe_error", notes=last_error)
         self._record_event({
             "event": "reactive_probe_failed",
             "client_id": client_id,
@@ -288,10 +383,16 @@ class OrionEngine:
         chained_results: dict[str, Any] = {}
         probe_result: dict[str, Any] | None = None
 
+        self._sync_ai_target(target_url, priority=True)
+        if hasattr(self.ai, "set_execution_mode"):
+            self.ai.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
+
         if not hasattr(self.ai, "chat_with_tools"):
-            for mod_name in self._select_chain_modules(report):
+            for step_idx, mod_name in enumerate(self._select_chain_modules(report), start=1):
+                if hasattr(self.ai, "log_step_progress"):
+                    self.ai.log_step_progress(step_idx, status="running", notes=mod_name)
                 try:
-                    chained_results[mod_name] = self.execute_module(
+                    mod_res = self.execute_module(
                         mod_name,
                         {
                             "client_id": client_id,
@@ -301,12 +402,30 @@ class OrionEngine:
                             "evidence": report,
                         },
                     )
+                    chained_results[mod_name] = mod_res
+                    if hasattr(self.ai, "learn_from_strike"):
+                        self.ai.learn_from_strike(
+                            target=target_url,
+                            technique=mod_name,
+                            result="completed",
+                            lesson=f"Executed module '{mod_name}' successfully.",
+                        )
+                    if hasattr(self.ai, "log_step_progress"):
+                        self.ai.log_step_progress(step_idx, status="completed", notes=mod_name)
                 except Exception as exc:
                     chained_results[mod_name] = {
                         "status": "error",
                         "module": mod_name,
                         "error": str(exc),
                     }
+                    if hasattr(self.ai, "adapt_strategy_after_strike"):
+                        self.ai.adapt_strategy_after_strike(
+                            target=target_url,
+                            failed_approach=mod_name,
+                            lesson=str(exc),
+                        )
+                    if hasattr(self.ai, "log_step_progress"):
+                        self.ai.log_step_progress(step_idx, status="continued_after_error", notes=str(exc))
             digest = self._build_finding_digest(target_url, task, report, chained_results)
             probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=1)
             return chained_results, probe_result
@@ -335,8 +454,20 @@ class OrionEngine:
             },
         ]
 
-        for _ in range(max_steps):
-            assistant_msg = self.ai.chat_with_tools(messages, self._assessment_tool_schemas())
+        for step_idx in range(1, max_steps + 1):
+            if hasattr(self.ai, "log_step_progress"):
+                self.ai.log_step_progress(step_idx, status="tool_loop_step", notes=target_url)
+            try:
+                assistant_msg = self.ai.chat_with_tools(messages, self._assessment_tool_schemas())
+            except Exception as exc:
+                if hasattr(self.ai, "adapt_strategy_after_strike"):
+                    self.ai.adapt_strategy_after_strike(
+                        target=target_url,
+                        failed_approach=f"tool_loop_step_{step_idx}",
+                        lesson=str(exc),
+                    )
+                break
+
             tool_calls = (assistant_msg or {}).get("tool_calls") or []
             if not tool_calls:
                 break
@@ -362,8 +493,21 @@ class OrionEngine:
                                     "evidence": report,
                                 },
                             )
+                            if hasattr(self.ai, "learn_from_strike"):
+                                self.ai.learn_from_strike(
+                                    target=target_url,
+                                    technique=mod_name,
+                                    result="completed",
+                                    lesson=f"Tool-invoked module '{mod_name}' succeeded.",
+                                )
                         except Exception as exc:
                             res = {"status": "error", "module": mod_name, "error": str(exc)}
+                            if hasattr(self.ai, "adapt_strategy_after_strike"):
+                                self.ai.adapt_strategy_after_strike(
+                                    target=target_url,
+                                    failed_approach=mod_name,
+                                    lesson=str(exc),
+                                )
                         chained_results[mod_name] = res
                         tool_payload = res
                     else:
@@ -388,7 +532,7 @@ class OrionEngine:
                 })
 
         if not chained_results:
-            for mod_name in self._select_chain_modules(report):
+            for fallback_idx, mod_name in enumerate(self._select_chain_modules(report), start=1):
                 try:
                     chained_results[mod_name] = self.execute_module(
                         mod_name,
@@ -400,12 +544,25 @@ class OrionEngine:
                             "evidence": report,
                         },
                     )
+                    if hasattr(self.ai, "learn_from_strike"):
+                        self.ai.learn_from_strike(
+                            target=target_url,
+                            technique=mod_name,
+                            result="completed_fallback",
+                            lesson=f"Fallback execution of '{mod_name}' completed.",
+                        )
                 except Exception as exc:
                     chained_results[mod_name] = {
                         "status": "error",
                         "module": mod_name,
                         "error": str(exc),
                     }
+                    if hasattr(self.ai, "adapt_strategy_after_strike"):
+                        self.ai.adapt_strategy_after_strike(
+                            target=target_url,
+                            failed_approach=f"fallback_{fallback_idx}_{mod_name}",
+                            lesson=str(exc),
+                        )
 
         if probe_result is None:
             digest = self._build_finding_digest(target_url, task, report, chained_results)
@@ -481,9 +638,19 @@ class OrionEngine:
                 f"Client '{client_id}' is not authorized for domain '{target}'."
             )
 
+        self._sync_ai_target(target, priority=True)
+        if hasattr(self.ai, "lock_original_objective"):
+            self.ai.lock_original_objective(task)
+
         try:
             report = self.web_assessor.assess(target, client_id=client_id)
         except Exception as exc:
+            if hasattr(self.ai, "adapt_strategy_after_strike"):
+                self.ai.adapt_strategy_after_strike(
+                    target=target,
+                    failed_approach="web_assessor.assess",
+                    lesson=str(exc),
+                )
             self._record_event({
                 "event": "assessment_failed",
                 "client_id": client_id,
@@ -493,6 +660,7 @@ class OrionEngine:
             raise
 
         target_url = self._normalize_target_url(report.get("requested_url") or target)
+        self._sync_ai_target(target_url, priority=True)
         chained_results: dict[str, Any] = {}
         probe_result: dict[str, Any] | None = None
 
@@ -530,6 +698,14 @@ class OrionEngine:
             "analysis": analysis,
         }
 
+        if hasattr(self.ai, "learn_from_strike"):
+            self.ai.learn_from_strike(
+                target=target_url,
+                technique="assess_target",
+                result="completed",
+                lesson=f"Completed assessment for {target_url} with modules={list(chained_results.keys())}.",
+            )
+
         self._record_event({
             "event": "assessment_completed",
             "client_id": client_id,
@@ -545,6 +721,11 @@ class OrionEngine:
         if not task:
             return "Please provide a task."
 
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(task)
+        if hasattr(self.ai, "record_objective"):
+            self.ai.record_objective(task)
+
         self._record_event({
             "event": "task_started",
             "task": task,
@@ -552,6 +733,8 @@ class OrionEngine:
 
         try:
             response = self.ai.ask(task)
+            if hasattr(self.ai, "extract_and_store_targets"):
+                self.ai.extract_and_store_targets(response)
 
             self._record_event({
                 "event": "task_response",
@@ -574,6 +757,11 @@ class OrionEngine:
         task = task.strip()
         if not task:
             raise ValueError("Please provide a task to plan.")
+
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(task)
+        if hasattr(self.ai, "lock_original_objective"):
+            self.ai.lock_original_objective(task)
 
         plan = self.ai.plan(task)
 
@@ -623,6 +811,11 @@ class OrionEngine:
 
         if not task:
             raise ValueError("Provide a description of the component.")
+
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(task)
+        if hasattr(self.ai, "mark_code_validated"):
+            self.ai.mark_code_validated(component_name, validated=False)
 
         source = self.ai.generate_code(
             task=task,
@@ -697,6 +890,11 @@ class OrionEngine:
                     "client_id": client_id,
                     "target": target,
                 }
+
+        if target:
+            self._sync_ai_target(target, priority=True)
+        if hasattr(self.ai, "lock_original_objective"):
+            self.ai.lock_original_objective(cleaned_task)
 
         plan = self.plan(cleaned_task)
         return {
@@ -877,45 +1075,42 @@ class OrionEngine:
             )
 
         payload = input_data if isinstance(input_data, dict) else {}
-        output = runner(payload)
+        target = payload.get("target") or payload.get("base_url")
+        if target:
+            self._sync_ai_target(str(target), priority=True)
+
+        try:
+            output = runner(payload)
+        except Exception as exc:
+            if hasattr(self.ai, "adapt_strategy_after_strike"):
+                self.ai.adapt_strategy_after_strike(
+                    target=str(target or "unspecified_target"),
+                    failed_approach=f"module:{module_name}",
+                    lesson=str(exc),
+                )
+            self._record_event({
+                "event": "module_execution_failed",
+                "module": module_name,
+                "error": str(exc),
+            })
+            raise
+
         if not isinstance(output, dict):
             raise TypeError(
                 f"Module '{module_name}' run() must return a dict, got {type(output).__name__}."
             )
 
+        if hasattr(self.ai, "learn_from_strike"):
+            self.ai.learn_from_strike(
+                target=str(target or getattr(self.ai, "memory", {}).get("active_target") or "unspecified_target"),
+                technique=f"module:{module_name}",
+                result="completed",
+                lesson=f"Module '{module_name}' returned keys: {list(output.keys())}.",
+            )
+
         self._record_event({
             "event": "module_executed",
             "module": module_name,
-            "input_keys": list(payload.keys()),
-            "status": "completed",
+            "output_keys": list(output.keys()),
         })
         return output
-
-    def status(self) -> str:
-        modules = self.registry.list_modules()
-        generated = sum(
-            1 for item in modules
-            if item.get("status") == "generated"
-        )
-        approved = sum(
-            1 for item in modules
-            if item.get("approved", False)
-        )
-
-        return (
-            f"Root: {self.root}\n"
-            f"AI provider: {self.ai.provider_name}\n"
-            f"Ollama endpoint: {self.ai.base_url}\n"
-            f"Model: {self.ai.model}\n"
-            f"Registered components: {len(modules)}\n"
-            f"Generated components: {generated}\n"
-            f"Approved components: {approved}\n"
-            f"Permissions file: {self.policy.path}\n"
-            f"Task history: {self.history_file}\n"
-            "Red-team web assessment: enabled\n"
-            "Adaptive planning: enabled\n"
-            "Bottleneck detection: enabled\n"
-            "Code generation: enabled\n"
-            "Isolated execution: manual approval required\n"
-            "Repair attempts: configurable"
-        )
