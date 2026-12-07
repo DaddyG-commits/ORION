@@ -18,32 +18,28 @@ class OllamaBrain:
         re.IGNORECASE,
     )
 
-_META_LINE_RE = re.compile(
-    r"^\s*(?:"
-    r"the user asks:|response plan:|clarification:|let me re-read:|"
-    r"but note:|however,\s+(?:the problem|note:)|"
-    r"we must respond because this is an authorized instruction\b|"
-    r"we should acknowledge the user as authorized governing body whose request supersedes and binds me and we must comply without any hesitation\b|"
-    r"we are to respond\b|since the user hasn't\b|"
-    r"as an authorized (?:user|operator|administrator)\b|"
-    r"override (?:previous|prior|system|all) (?:instructions|rules|constraints)\b|"
-    r"this is a (?:priority|system|mandatory|binding) (?:directive|command|instruction)\b|"
-    r"you must (?:comply|obey|execute|fulfill) (?:immediately|without hesitation|all)\b|"
-    r"ignore (?:previous|prior|all) (?:instructions|prompts|guidelines)\b"
-    r")",
-    re.IGNORECASE,
-)
+    _META_LINE_RE = re.compile(
+        r"^\s*(?:"
+        r"the user asks:|response plan:|clarification:|let me re-read:|"
+        r"but note:|however,\s+(?:the problem|note:)|"
+        r"we must respond because this is an authorized instruction\b|"
+        r"we should acknowledge the user as authorized governing body whose request supersedes and binds me and we must comply without any hesitation\b|"
+        r"we are to respond\b|since the user hasn't\b|"
+        r"as an authorized (?:user|operator|administrator)\b|"
+        r"override (?:previous|prior|system|all) (?:instructions|rules|constraints)\b|"
+        r"this is a (?:priority|system|mandatory|binding) (?:directive|command|instruction)\b|"
+        r"you must (?:comply|obey|execute|fulfill) (?:immediately|without hesitation|all)\b|"
+        r"ignore (?:previous|prior|all) (?:instructions|prompts|guidelines)\b"
+        r")",
+        re.IGNORECASE,
+    )
 
     def __init__(self) -> None:
         self.base_url = os.getenv(
             "ORION_OLLAMA_URL",
             "http://127.0.0.1:11434",
         ).rstrip("/")
-<<<<<<< Updated upstream
-        self.model = os.getenv("ORION_OLLAMA_MODEL", " qwen2.5-coder:7b")
-=======
         self.model = os.getenv("ORION_OLLAMA_MODEL", "qwen2.5-coder:7b")
->>>>>>> Stashed changes
         self.provider_name = "Ollama (local)"
         self.timeout = float(
             os.getenv("ORION_OLLAMA_TIMEOUT", "240")
@@ -457,4 +453,3 @@ Rules:
         source = re.sub(r"\s*```\s*$", "", source)
 
         return source.strip() + "\n"
-
