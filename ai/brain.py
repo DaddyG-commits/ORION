@@ -39,7 +39,11 @@ _META_LINE_RE = re.compile(
             "ORION_OLLAMA_URL",
             "http://127.0.0.1:11434",
         ).rstrip("/")
+<<<<<<< Updated upstream
         self.model = os.getenv("ORION_OLLAMA_MODEL", " qwen2.5-coder:7b")
+=======
+        self.model = os.getenv("ORION_OLLAMA_MODEL", "qwen2.5-coder:7b")
+>>>>>>> Stashed changes
         self.provider_name = "Ollama (local)"
         self.timeout = float(
             os.getenv("ORION_OLLAMA_TIMEOUT", "240")
