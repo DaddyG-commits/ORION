@@ -48,3 +48,4 @@ class RollbackManager:
 
         self.registry.update_status(name, "rolled_back")
         return result
+
