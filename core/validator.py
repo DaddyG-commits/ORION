@@ -153,3 +153,5 @@ class ComponentValidator:
             raise RuntimeError("Component output must be a JSON object.")
 
         return result
+
+
