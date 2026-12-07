@@ -25,17 +25,39 @@ BANNER = r'''
 BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
 
 
+def get_system_status(engine: OrionEngine) -> dict:
+    if hasattr(engine, "status") and callable(engine.status):
+        raw_status = engine.status()
+        if isinstance(raw_status, dict):
+            return raw_status
+        return {"status": str(raw_status)}
+
+    mem = getattr(engine.ai, "memory", {}) or {}
+    return {
+        "provider": getattr(engine.ai, "provider_name", "unknown"),
+        "model": getattr(engine.ai, "model", "unknown"),
+        "active_target": mem.get("active_target"),
+        "targets_count": len(mem.get("targets") or []),
+        "strikes_count": len(mem.get("strikes") or []),
+        "lessons_count": len(mem.get("lessons_learned") or []),
+        "continuous_mode": mem.get("continuous_mode", True),
+        "registered_modules_count": len(engine.registry.list_modules()),
+    }
+
+
 def show_header(engine: OrionEngine) -> None:
     banner = Text()
     for line, color in zip(BANNER.strip("\n").splitlines(), BANNER_COLORS):
         banner.append(line + "\n", style=f"bold {color}")
     console.print(banner)
 
+    active_target = (getattr(engine.ai, "memory", {}) or {}).get("active_target") or "none"
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI engineering\n"
             f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
-            f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan]",
+            f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
+            f"Target: [yellow]{escape(str(active_target))}[/yellow]",
             border_style="cyan",
             expand=False,
         )
@@ -49,6 +71,7 @@ def show_help() -> None:
 
     table.add_row("ask <task>", "Ask local Qwen a question")
     table.add_row("plan <task>", "Generate an engineering plan")
+    table.add_row("campaign <task>", "Run a continuous multi-step campaign without stopping")
     table.add_row(
         "run <python|go> <task>",
         "Run adaptive code generation, testing and integration",
@@ -61,6 +84,7 @@ def show_help() -> None:
         "assess <client> <target> <task>",
         "Run a scope-checked red-team web assessment",
     )
+    table.add_row("memory", "Show stored targets, strikes, and learned lessons")
     table.add_row("modules", "List registered components")
     table.add_row("scan", "Discover local Python modules")
     table.add_row("sync", "Auto-register and approve modules in modules/")
@@ -101,7 +125,55 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "status":
-        console.print(Panel(engine.status(), title="System Status"))
+        status_payload = get_system_status(engine)
+        console.print(
+            Panel(
+                json.dumps(status_payload, indent=2, ensure_ascii=False, default=str),
+                title="System Status",
+                border_style="cyan",
+            )
+        )
+        return True
+
+    if action == "memory":
+        mem = getattr(engine.ai, "memory", {}) or {}
+        console.print(
+            Panel(
+                json.dumps(
+                    {
+                        "active_target": mem.get("active_target"),
+                        "targets": mem.get("targets") or [],
+                        "lessons_learned": mem.get("lessons_learned") or [],
+                        "recent_strikes": (mem.get("strikes") or [])[-10:],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                    default=str,
+                ),
+                title="ORION Memory & Strike Lessons",
+                border_style="magenta",
+            )
+        )
+        return True
+
+    if action == "campaign":
+        task = command[len(parts[0]):].strip()
+        if not task:
+            console.print("[yellow]Usage: campaign <task>[/yellow]")
+            return True
+
+        if hasattr(engine.ai, "run_continuous_campaign"):
+            campaign_res = engine.ai.run_continuous_campaign(task)
+        else:
+            campaign_res = {"status": "completed", "output": engine.ask(task)}
+
+        console.print(
+            Panel(
+                json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
+                title="Continuous Campaign Result",
+                border_style="green",
+            )
+        )
         return True
 
     if action == "modules":
