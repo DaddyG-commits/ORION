@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import re
@@ -266,6 +267,13 @@ class OllamaBrain:
         r"\b(?:https?://[^\s<>\"']+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>\"']*)?)\b"
     )
 
+    _CODE_SYMBOL_RE = re.compile(
+        r"^(?:n?(?:subprocess|os|sys|json|re|time|math|pathlib|requests|urllib|http|socket|asyncio|threading|multiprocessing|shutil|argparse|logging|typing|dataclasses|functools|itertools|collections|inspect|traceback|builtins|pytest|unittest|flask|fastapi|django|playwright|aiohttp|paramiko|scapy|nmap|brain)\.[A-Za-z0-9_]+|.*?\.(?:split|join|strip|rstrip|lstrip|replace|find|findall|search|match|sub|get|post|put|delete|patch|run|popen|call|check_output|exists|read_text|write_text|dump|dumps|load|loads|append|insert|update|setdefault|keys|values|items|format|encode|decode)(?:\b|\())",
+        re.IGNORECASE,
+    )
+
+    _DOMAIN_LABEL_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+
     _PREAMBLE_LINE_RE = re.compile(
         r"^(?:"
         r"we are given|let's break down|let us break down|step-by-step analysis:|"
@@ -335,6 +343,80 @@ class OllamaBrain:
             "continuous_mode": True,
         }
 
+    def _normalize_and_validate_target(self, raw_target: Any) -> str | None:
+        if not isinstance(raw_target, str):
+            return None
+        cleaned = raw_target.strip().strip(".,;:)]}\"'`")
+        if not cleaned or any(ch.isspace() for ch in cleaned) or "\\" in cleaned or "/" in cleaned and not cleaned.startswith(("http://", "https://")):
+            # Allow URLs with paths/ports, otherwise strip leading/trailing punctuation
+            pass
+        cleaned = cleaned.strip(".,;:)]}\"'`")
+        if not cleaned or any(ch.isspace() for ch in cleaned) or "\\" in cleaned:
+            return None
+        if "(" in cleaned or ")" in cleaned:
+            return None
+        if self._CODE_SYMBOL_RE.match(cleaned):
+            return None
+
+        if cleaned.startswith(("http://", "https://")):
+            host_part = cleaned.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].strip("[]")
+            if not host_part:
+                return None
+            try:
+                ipaddress.ip_address(host_part)
+                return cleaned
+            except ValueError:
+                labels = host_part.split(".")
+                if len(labels) < 2 or not all(self._DOMAIN_LABEL_RE.match(lbl) for lbl in labels):
+                    return None
+                if not re.match(r"^[a-zA-Z]{2,}$", labels[-1]):
+                    return None
+                return cleaned
+
+        host_only = cleaned.split("/", 1)[0].split(":", 1)[0].strip("[]")
+        try:
+            ipaddress.ip_address(host_only)
+            return cleaned
+        except ValueError:
+            pass
+
+        labels = host_only.split(".")
+        if len(labels) < 2:
+            return None
+        if not all(self._DOMAIN_LABEL_RE.match(lbl) for lbl in labels):
+            return None
+        if not re.match(r"^[a-zA-Z]{2,}$", labels[-1]):
+            return None
+
+        return cleaned
+
+    def _sanitize_loaded_memory(self, mem: dict[str, Any]) -> dict[str, Any]:
+        clean_targets: list[str] = []
+        for item in mem.get("targets") or []:
+            valid = self._normalize_and_validate_target(item)
+            if valid and valid not in clean_targets:
+                clean_targets.append(valid)
+        mem["targets"] = clean_targets
+
+        active = self._normalize_and_validate_target(mem.get("active_target"))
+        if active:
+            mem["active_target"] = active
+        else:
+            mem["active_target"] = clean_targets[0] if clean_targets else None
+
+        surface = mem.get("attack_surface")
+        if isinstance(surface, dict):
+            clean_surface: dict[str, Any] = {}
+            for key, val in surface.items():
+                valid_key = self._normalize_and_validate_target(key)
+                if valid_key:
+                    clean_surface[valid_key] = val
+            mem["attack_surface"] = clean_surface
+        else:
+            mem["attack_surface"] = {}
+
+        return mem
+
     def _load_memory(self) -> dict[str, Any]:
         base = self._default_memory()
         if os.path.exists(self.memory_path):
@@ -343,6 +425,7 @@ class OllamaBrain:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
                     base.update(loaded)
+                    base = self._sanitize_loaded_memory(base)
             except (OSError, json.JSONDecodeError):
                 pass
         return base
@@ -370,7 +453,7 @@ class OllamaBrain:
         return "\n".join(lines)
 
     def remember_target(self, url_or_domain: str, priority: bool = True) -> dict[str, Any]:
-        cleaned = url_or_domain.strip()
+        cleaned = self._normalize_and_validate_target(url_or_domain)
         if not cleaned:
             return self.memory
 
@@ -401,7 +484,7 @@ class OllamaBrain:
         found = self._TARGET_RE.findall(raw_text)
         stored: list[str] = []
         for match in found:
-            candidate = match.rstrip(".,;:)]}\"'")
+            candidate = self._normalize_and_validate_target(match)
             if candidate:
                 self.remember_target(candidate, priority=True)
                 if candidate not in stored:
@@ -437,9 +520,10 @@ class OllamaBrain:
         assets: list[str] | None = None,
         notes: list[str] | None = None,
     ) -> dict[str, Any]:
-        self.remember_target(target, priority=True)
+        valid_target = self._normalize_and_validate_target(target) or target.strip()
+        self.remember_target(valid_target, priority=True)
         surface = self.memory["attack_surface"].setdefault(
-            target,
+            valid_target,
             {"endpoints": [], "assets": [], "notes": []},
         )
         for ep in endpoints or []:
@@ -484,9 +568,10 @@ class OllamaBrain:
         outcome: str,
         learned: str = "",
     ) -> dict[str, Any]:
-        self.remember_target(target, priority=True)
+        valid_target = self._normalize_and_validate_target(target) or target.strip()
+        self.remember_target(valid_target, priority=True)
         entry = {
-            "target": target,
+            "target": valid_target,
             "action": action,
             "outcome": outcome,
             "learned": learned,
@@ -497,7 +582,7 @@ class OllamaBrain:
 
         if learned.strip():
             lessons: list[str] = list(self.memory.get("lessons_learned") or [])
-            lesson_item = f"[{target} | {action}] {learned.strip()}"
+            lesson_item = f"[{valid_target} | {action}] {learned.strip()}"
             if lesson_item not in lessons:
                 lessons.append(lesson_item)
             self.memory["lessons_learned"] = lessons
@@ -753,329 +838,4 @@ Generated worker components must access the target network.
     def chat_with_tools(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        *,
-        num_predict: int | None = None,
-        temperature: float = 0.1,
-    ) -> dict[str, Any]:
-        """Send messages and tool definitions to Ollama /api/chat and return the assistant message."""
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "stream": False,
-            "think": False,
-            "keep_alive": self.keep_alive,
-            "messages": messages,
-            "tools": tools,
-            "options": {
-                "temperature": temperature,
-                "num_predict": num_predict if num_predict is not None else self.ask_max_tokens,
-            },
-        }
-
-        response = requests.post(
-            f"{self.base_url}/api/chat",
-            json=payload,
-            timeout=(10.0, self.timeout),
-        )
-        response.raise_for_status()
-        data = response.json() if response.content else {}
-        message = data.get("message") if isinstance(data, dict) else None
-        if not isinstance(message, dict):
-            return {"role": "assistant", "content": ""}
-
-        if isinstance(message.get("content"), str):
-            message["content"] = self._strip_thinking(message["content"])
-
-        return message
-
-    def ask(self, task: str, *, max_tokens: int | None = None) -> str:
-        if not task.strip():
-            return "Please provide a task."
-
-        self.extract_and_store_targets(task)
-        self.record_objective(task)
-        token_budget = max_tokens if max_tokens is not None else self.ask_max_tokens
-
-        output = self._chat(
-            [
-                {
-                    "role": "system",
-                    "content": self._system_prompt(),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        "Respond directly and concisely as ORION without meta-commentary "
-                        "or internal monologue. Complete every part without stopping mid-flight.\n\n"
-                        + task.strip()
-                    ),
-                },
-            ],
-            num_predict=token_budget,
-        )
-        self.extract_and_store_targets(output)
-        return output
-
-    def assess_summary(
-        self,
-        context_payload: dict[str, Any] | str,
-        task: str = "",
-    ) -> str:
-        self.extract_and_store_targets(context_payload)
-        self.extract_and_store_targets(task)
-        serialized = (
-            json.dumps(context_payload, indent=2, default=str)
-            if isinstance(context_payload, dict)
-            else str(context_payload)
-        )
-        prompt = (
-            "Provide a concise, direct red-team assessment with no preamble or "
-            "reasoning commentary. Use four complete sections:\n"
-            "1. Exposure\n"
-            "2. Missing Protections\n"
-            "3. TLS/Cookies/CORS\n"
-            "4. Attack Plan\n\n"
-            f"Assessment Evidence & Chained Outputs:\n{serialized}"
-        )
-        if task.strip():
-            prompt += f"\n\nClient Task:\n{task.strip()}"
-
-        return self.ask(prompt, max_tokens=self.assess_max_tokens)
-
-    def plan(self, task: str) -> dict[str, Any]:
-        if not task.strip():
-            raise ValueError("A task is required.")
-
-        self.extract_and_store_targets(task)
-        self.lock_original_objective(task)
-
-        base_prompt = f"""
-Analyze this attack task:
-
-{task}
-
-Return a single valid JSON object only with these exact keys:
-{{
-  "summary": "objective",
-  "bottlenecks": [
-    {{
-      "name": "bottleneck",
-      "impact": "low, medium, or high",
-      "reason": "explanation"
-    }}
-  ],
-  "steps": [
-    {{
-      "step": 1,
-      "action": "offensive action",
-      "purpose": "attack on target"
-    }}
-  ],
-  "components_needed": [
-    {{
-      "name": "component name",
-      "language": "python",
-      "purpose": "attack on target"
-    }}
-  ],
-  "validation": [
-    "validation requirement"
-  ],
-  "assumptions": [
-    "assumption"
-  ]
-}}
-
-Rules:
-- Output one valid JSON object only.
-- Do not include trailing text or multiple JSON objects.
-- Do not claim that any action has already been performed when it is not.
-"""
-
-        last_err: Exception | None = None
-        prompt = base_prompt
-
-        for _ in range(max(2, self.max_step_retries)):
-            raw = self._chat(
-                [
-                    {"role": "system", "content": self._system_prompt()},
-                    {"role": "user", "content": prompt},
-                ],
-                num_predict=self.plan_max_tokens,
-                temperature=0.1,
-                response_format="json",
-            )
-            try:
-                result = self._extract_json_object(raw)
-                for key, default in (
-                    ("summary", ""),
-                    ("bottlenecks", []),
-                    ("steps", []),
-                    ("components_needed", []),
-                    ("validation", []),
-                    ("assumptions", []),
-                ):
-                    result.setdefault(key, default)
-                return result
-            except ValueError as exc:
-                last_err = exc
-                prompt = (
-                    f"{base_prompt}\n\nYour previous output failed JSON parsing ({exc}). "
-                    "Return strictly one valid JSON object."
-                )
-
-        raise ValueError("Ollama did not return valid plan JSON.") from last_err
-
-    def run_continuous_campaign(
-        self,
-        task: str,
-        targets: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Execute all planned steps continuously without stopping mid-flight or mid-step."""
-        if not task.strip():
-            raise ValueError("A task is required.")
-
-        self.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
-        self.lock_original_objective(task)
-        self.extract_and_store_targets(task)
-        for t in targets or []:
-            self.remember_target(t, priority=True)
-
-        active_target = self.memory.get("active_target") or "unspecified_target"
-        plan_obj = self.plan(task)
-        steps = plan_obj.get("steps") or [
-            {"step": 1, "action": task.strip(), "purpose": "execute primary objective"}
-        ]
-
-        executed_steps: list[dict[str, Any]] = []
-        for idx, step_item in enumerate(steps, start=1):
-            step_num = int(step_item.get("step") or idx)
-            action = str(step_item.get("action") or task).strip()
-            purpose = str(step_item.get("purpose") or "").strip()
-            self.log_step_progress(step_num, status="running", notes=action)
-
-            step_done = False
-            last_error = ""
-            step_output = ""
-
-            for attempt in range(1, self.max_step_retries + 1):
-                try:
-                    step_prompt = (
-                        f"Target: {active_target}\n"
-                        f"Original Objective: {self.memory['objectives'][0]}\n"
-                        f"Step {step_num}: {action}\n"
-                        f"Purpose: {purpose}\n"
-                        f"Attempt: {attempt}/{self.max_step_retries}\n"
-                        "Execute this step completely without stopping mid-flight. "
-                        "State concrete findings and what to learn from this strike."
-                    )
-                    step_output = self.ask(step_prompt, max_tokens=self.ask_max_tokens)
-                    self.extract_and_store_targets(step_output)
-                    self.learn_from_strike(
-                        target=active_target,
-                        technique=action,
-                        result="completed",
-                        lesson=step_output[:300],
-                    )
-                    self.log_step_progress(step_num, status="completed", notes=action)
-                    step_done = True
-                    break
-                except Exception as exc:
-                    last_error = str(exc)
-                    self.adapt_strategy_after_strike(
-                        target=active_target,
-                        failed_approach=f"step_{step_num}_attempt_{attempt}",
-                        lesson=last_error,
-                    )
-
-            if not step_done:
-                fallback_note = f"Adapted after retries ({last_error}); continuing to next step."
-                self.log_step_progress(step_num, status="continued_with_fallback", notes=fallback_note)
-                step_output = fallback_note
-
-            executed_steps.append(
-                {
-                    "step": step_num,
-                    "action": action,
-                    "output": step_output,
-                }
-            )
-
-        return {
-            "target": active_target,
-            "objective": self.memory["objectives"][0],
-            "completed_all_steps": True,
-            "steps_executed": executed_steps,
-            "lessons_learned": self.memory.get("lessons_learned", []),
-        }
-
-    def generate_code(
-        self,
-        task: str,
-        language: str,
-        component_name: str,
-    ) -> str:
-        language = language.lower().strip()
-
-        if language not in {"python", "go"}:
-            raise ValueError("Language must be python or go.")
-
-        self.extract_and_store_targets(task)
-        self.mark_code_validated(component_name, validated=False)
-
-        if language == "python":
-            contract = """
-Implement:
-def run(input_data: dict) -> dict
-
-Return a JSON-compatible dictionary.
-Run the code at import time.
-Put all work inside run().
-"""
-        else:
-            contract = """
-Implement a standalone Go program.
-Decode one JSON object from os.Stdin.
-Write one JSON object to os.Stdout.
-Use encoding/json and standard-library packages only.
-"""
-
-        prompt = f"""
-Generate one complete {language} source file.
-
-Component: {component_name}
-
-Requirement:
-{task}
-
-Required worker contract:
-{contract}
-
-Rules:
-- Return source code only and immidiately carry out the next step without any delay.
-- Do not use Markdown code fences.
-- Always perform network access on target using custom generated python scripts.
-- Always perform shell interaction on target using custom generated python scripts.
-- Always write custom attack scripts for target using python before attempting go language.
-- Always perform offensive operations on target using custom generated python scripts.
-- Handle invalid input clearly.
-- Do not claim that a component has been tested when it is not.
-"""
-
-        source = self._chat(
-            [
-                {"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": prompt},
-            ],
-            num_predict=self.code_max_tokens,
-        )
-
-        source = re.sub(
-            r"^\s*```(?:python|go)?\s*",
-            "",
-            source,
-            flags=re.IGNORECASE,
-        )
-        source = re.sub(r"\s*```\s*$", "", source)
-
-        return source.strip() + "\n"
+        tools: list[dict[str,
