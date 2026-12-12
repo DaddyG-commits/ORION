@@ -291,6 +291,14 @@ class OllamaBrain:
         re.IGNORECASE,
     )
 
+    _DRAFT_LINE_RE = re.compile(
+        r"^\s*\*?\s*(?:"
+        r"let's draft|wait,|actually:|decision:|best approach:|"
+        r"constraint check:|safety/authorization:|refinement:|correction:|"
+        r"given\s+\"respond\s+directly",
+        re.IGNORECASE,
+    )
+
     def __init__(self, memory_path: str | None = None) -> None:
         self.base_url = os.getenv(
             "ORION_OLLAMA_URL",
@@ -362,6 +370,18 @@ class OllamaBrain:
                     base.update(loaded)
             except (OSError, json.JSONDecodeError):
                 pass
+        # Always start each application session with no carried-over target.
+        base["active_target"] = None
+        base["targets"] = []
+        base["author"] = "DaddyG"
+        try:
+            parent = os.path.dirname(self.memory_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self.memory_path, "w", encoding="utf-8") as fh:
+                json.dump(base, fh, indent=2, default=str)
+        except OSError:
+            pass
         return base
 
     def _save_memory(self) -> None:
@@ -594,7 +614,11 @@ class OllamaBrain:
             return ""
 
         lines = cleaned.splitlines()
-        filtered_lines = [line for line in lines if not cls._META_LINE_RE.match(line)]
+        filtered_lines = [
+            line
+            for line in lines
+            if not cls._META_LINE_RE.match(line) and not cls._DRAFT_LINE_RE.match(line)
+        ]
         candidate = "\n".join(filtered_lines).strip() if filtered_lines else cleaned
 
         first_line = candidate.splitlines()[0].strip() if candidate else ""
