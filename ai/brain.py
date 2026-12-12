@@ -701,7 +701,7 @@ Generated worker components must access the target network.
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": True,
-            "think": False,
+            "think": True,
             "keep_alive": self.keep_alive,
             "messages": messages,
             "options": {
