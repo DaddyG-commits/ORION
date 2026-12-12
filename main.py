@@ -30,6 +30,15 @@ def _active_target(engine: OrionEngine) -> str:
     return str(mem.get("active_target") or "none")
 
 
+def _show_target_bar(engine: OrionEngine, phase_label: str | None = None) -> None:
+    target = _active_target(engine)
+    suffix = f" | Phase: [bold cyan]{escape(phase_label)}[/bold cyan]" if phase_label else ""
+    console.print(
+        f"[bold yellow][Target: {escape(target)}][/bold yellow]{suffix}",
+        highlight=False,
+    )
+
+
 def get_system_status(engine: OrionEngine) -> dict:
     if hasattr(engine, "status") and callable(engine.status):
         raw_status = engine.status()
@@ -115,6 +124,36 @@ def display_result(result: dict) -> None:
     )
 
 
+def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]) -> None:
+    """Automatically advance from target capture -> Phase 1 planning -> Phase 2 execution."""
+    active = _active_target(engine)
+    _show_target_bar(engine, "Phase 1/2: Attack Surface & Planning")
+
+    plan_obj = engine.plan(task)
+    console.print(
+        Panel(
+            json.dumps(plan_obj, indent=2, ensure_ascii=False, default=str),
+            title=f"Phase 1 Plan • Target: {escape(active)}",
+            border_style="cyan",
+        )
+    )
+
+    _show_target_bar(engine, "Phase 2/2: Continuous Execution")
+    if hasattr(engine.ai, "run_continuous_campaign"):
+        campaign_res = engine.ai.run_continuous_campaign(task, targets=targets)
+    else:
+        campaign_res = {"status": "completed", "output": engine.ask(task)}
+
+    _show_target_bar(engine, "Completed")
+    console.print(
+        Panel(
+            json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
+            title=f"Phase 2 Campaign Execution • Target: {escape(_active_target(engine))}",
+            border_style="green",
+        )
+    )
+
+
 def handle(engine: OrionEngine, command: str) -> bool:
     parts = command.split(maxsplit=3)
     if not parts:
@@ -132,6 +171,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "status":
         status_payload = get_system_status(engine)
+        _show_target_bar(engine)
         console.print(
             Panel(
                 json.dumps(status_payload, indent=2, ensure_ascii=False, default=str),
@@ -143,6 +183,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "memory":
         mem = getattr(engine.ai, "memory", {}) or {}
+        _show_target_bar(engine)
         console.print(
             Panel(
                 json.dumps(
@@ -168,16 +209,22 @@ def handle(engine: OrionEngine, command: str) -> bool:
             console.print("[yellow]Usage: campaign <task>[/yellow]")
             return True
 
-        console.print(f"[cyan]Starting continuous campaign (target={escape(_active_target(engine))})...[/cyan]")
+        detected_targets = (
+            engine.ai.extract_and_store_targets(task)
+            if hasattr(engine.ai, "extract_and_store_targets")
+            else []
+        )
+        _show_target_bar(engine, "Continuous Campaign")
         if hasattr(engine.ai, "run_continuous_campaign"):
-            campaign_res = engine.ai.run_continuous_campaign(task)
+            campaign_res = engine.ai.run_continuous_campaign(task, targets=detected_targets)
         else:
             campaign_res = {"status": "completed", "output": engine.ask(task)}
 
+        _show_target_bar(engine)
         console.print(
             Panel(
                 json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
-                title="Continuous Campaign Result",
+                title=f"Continuous Campaign Result • Target: {escape(_active_target(engine))}",
                 border_style="green",
             )
         )
@@ -240,11 +287,15 @@ def handle(engine: OrionEngine, command: str) -> bool:
                 raise ValueError("JSON input for exec must be a JSON object.")
             input_data = parsed
 
+        if hasattr(engine.ai, "extract_and_store_targets"):
+            engine.ai.extract_and_store_targets(input_data)
+        _show_target_bar(engine, f"Exec: {module_name}")
+
         output = engine.execute_module(module_name, input_data)
         console.print(
             Panel(
                 json.dumps(output, indent=2, ensure_ascii=False, default=str),
-                title=f"Module Output: {module_name}",
+                title=f"Module Output: {module_name} • Target: {escape(_active_target(engine))}",
                 border_style="green",
             )
         )
@@ -265,12 +316,16 @@ def handle(engine: OrionEngine, command: str) -> bool:
             console.print("[yellow]Usage: plan <task>[/yellow]")
             return True
 
+        if hasattr(engine.ai, "extract_and_store_targets"):
+            engine.ai.extract_and_store_targets(task)
+        _show_target_bar(engine, "Planning")
+
         plan = engine.plan(task)
 
         console.print(
             Panel(
                 json.dumps(plan, indent=2, ensure_ascii=False),
-                title="Engineering Plan",
+                title=f"Engineering Plan • Target: {escape(_active_target(engine))}",
                 border_style="cyan",
             )
         )
@@ -283,6 +338,9 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
         language = parts[1].lower()
         task = command.split(maxsplit=2)[2].strip()
+        if hasattr(engine.ai, "extract_and_store_targets"):
+            engine.ai.extract_and_store_targets(task)
+        _show_target_bar(engine, f"Run ({language})")
 
         result = engine.run_adaptive(
             task,
@@ -304,6 +362,9 @@ def handle(engine: OrionEngine, command: str) -> bool:
         target = parts[2]
         task = parts[3].strip()
 
+        if hasattr(engine.ai, "remember_target"):
+            engine.ai.remember_target(target, priority=True)
+        _show_target_bar(engine, f"Assessment ({client_id})")
         console.print(f"[cyan]Running assessment on {escape(target)} (client={escape(client_id)})...[/cyan]")
         report = engine.assess_target(
             client_id=client_id,
@@ -377,13 +438,34 @@ def handle(engine: OrionEngine, command: str) -> bool:
         if not task:
             console.print("[yellow]Usage: ask <task>[/yellow]")
             return True
+
+        detected_targets = (
+            engine.ai.extract_and_store_targets(task)
+            if hasattr(engine.ai, "extract_and_store_targets")
+            else []
+        )
+        if detected_targets:
+            _run_auto_target_pipeline(engine, task, detected_targets)
+            return True
     else:
         task = command
+        detected_targets = (
+            engine.ai.extract_and_store_targets(task)
+            if hasattr(engine.ai, "extract_and_store_targets")
+            else []
+        )
+        if detected_targets:
+            _run_auto_target_pipeline(engine, task, detected_targets)
+            return True
 
     response = engine.ask(task)
 
     console.print(
-        Panel(response, title="ORION AI", border_style="green")
+        Panel(
+            response,
+            title=f"ORION AI • Target: {escape(_active_target(engine))}",
+            border_style="green",
+        )
     )
     return True
 
@@ -401,9 +483,13 @@ def main() -> None:
 
     while True:
         try:
-            command = Prompt.ask(
-                "\n[bold green]ORION>[/bold green]"
-            ).strip()
+            active = _active_target(engine)
+            prompt_label = (
+                f"\n[bold green]ORION[/bold green] [[yellow]{escape(active)}[/yellow]]>"
+                if active != "none"
+                else "\n[bold green]ORION>[/bold green]"
+            )
+            command = Prompt.ask(prompt_label).strip()
 
             if not command:
                 continue
