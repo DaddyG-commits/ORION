@@ -824,18 +824,39 @@ class OrionEngine:
         return [p.stem for p in sorted(self.modules_dir.glob("*.py")) if not p.name.startswith("_")]
 
     def sync_modules(self, approve: bool = True) -> list[str]:
+        import inspect
+
         candidates = self.discover_modules()
         synced: list[str] = []
+        reg_fn = self.registry.register
+        params = inspect.signature(reg_fn).parameters
+
         for mod_name in candidates:
             mod_file = self.modules_dir / f"{mod_name}.py"
             if not mod_file.exists():
                 continue
-            self.registry.register(
-                name=mod_name,
-                source=str(mod_file.relative_to(self.root)),
-            )
+
+            rel_source = str(mod_file.relative_to(self.root))
+            kwargs: dict[str, Any] = {}
+            if "name" in params:
+                kwargs["name"] = mod_name
+            if "source" in params:
+                kwargs["source"] = rel_source
+            elif "path" in params:
+                kwargs["path"] = rel_source
+            if "language" in params:
+                kwargs["language"] = "python"
+            if "approved" in params:
+                kwargs["approved"] = approve
+
+            if kwargs:
+                reg_fn(**kwargs)
+            else:
+                reg_fn(mod_name, rel_source)
+
             if approve and hasattr(self.registry, "approve"):
                 self.registry.approve(mod_name)
+
             synced.append(mod_name)
         return synced
         
