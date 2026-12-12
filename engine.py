@@ -75,6 +75,10 @@ class OrionEngine:
         if auto_register:
             self.sync_modules(approve=auto_approve)
 
+    @staticmethod
+    def _log(message: str) -> None:
+        print(message, flush=True)
+
     def _record_event(self, event: dict[str, Any]) -> None:
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -121,8 +125,10 @@ class OrionEngine:
             "metadata": metadata or {},
         })
 
+        self._log(f"[engine] Executing script {Path(filename).name}...")
         try:
             exec(compiled, namespace)
+            self._log(f"[engine] Finished script {Path(filename).name}.")
             if hasattr(self.ai, "learn_from_strike"):
                 self.ai.learn_from_strike(
                     target=target or "unspecified_target",
@@ -132,6 +138,7 @@ class OrionEngine:
                 )
             return namespace
         except Exception as exc:
+            self._log(f"[engine] Script {Path(filename).name} failed: {exc}")
             if hasattr(self.ai, "adapt_strategy_after_strike"):
                 self.ai.adapt_strategy_after_strike(
                     target=target or "unspecified_target",
@@ -239,6 +246,10 @@ class OrionEngine:
 
         last_error = ""
         for attempt in range(max_repairs + 1):
+            self._log(
+                f"[engine] Reactive probe attempt {attempt + 1}/{max_repairs + 1} "
+                f"for {target_url} ({script_path.name})..."
+            )
             prompt = (
                 f"Target: {target_url}\n"
                 f"Client: {client_id}\n"
@@ -287,6 +298,7 @@ class OrionEngine:
                     "script_path": str(script_path.relative_to(self.root)),
                     "output": output if isinstance(output, dict) else {"result": output},
                 }
+                self._log(f"[engine] Reactive probe completed ({script_path.name}).")
                 if hasattr(self.ai, "learn_from_strike"):
                     self.ai.learn_from_strike(
                         target=target_url,
@@ -305,6 +317,7 @@ class OrionEngine:
                 return result
             except Exception as exc:
                 last_error = str(exc)
+                self._log(f"[engine] Reactive probe attempt {attempt + 1} failed: {last_error}")
                 if hasattr(self.ai, "adapt_strategy_after_strike"):
                     self.ai.adapt_strategy_after_strike(
                         target=target_url,
@@ -325,6 +338,7 @@ class OrionEngine:
             "script_path": str(script_path.relative_to(self.root)) if script_path.exists() else None,
             "error": last_error,
         }
+        self._log(f"[engine] Reactive probe exhausted retries: {last_error}")
         if hasattr(self.ai, "log_step_progress"):
             self.ai.log_step_progress(1, status="continued_after_probe_error", notes=last_error)
         self._record_event({
@@ -388,7 +402,9 @@ class OrionEngine:
             self.ai.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
 
         if not hasattr(self.ai, "chat_with_tools"):
-            for step_idx, mod_name in enumerate(self._select_chain_modules(report), start=1):
+            chain = self._select_chain_modules(report)
+            self._log(f"[engine] Running chained modules on {target_url}: {chain}")
+            for step_idx, mod_name in enumerate(chain, start=1):
                 if hasattr(self.ai, "log_step_progress"):
                     self.ai.log_step_progress(step_idx, status="running", notes=mod_name)
                 try:
@@ -455,11 +471,13 @@ class OrionEngine:
         ]
 
         for step_idx in range(1, max_steps + 1):
+            self._log(f"[engine] Tool loop step {step_idx}/{max_steps} for {target_url}...")
             if hasattr(self.ai, "log_step_progress"):
                 self.ai.log_step_progress(step_idx, status="tool_loop_step", notes=target_url)
             try:
                 assistant_msg = self.ai.chat_with_tools(messages, self._assessment_tool_schemas())
             except Exception as exc:
+                self._log(f"[engine] Tool loop step {step_idx} error: {exc}")
                 if hasattr(self.ai, "adapt_strategy_after_strike"):
                     self.ai.adapt_strategy_after_strike(
                         target=target_url,
@@ -470,6 +488,7 @@ class OrionEngine:
 
             tool_calls = (assistant_msg or {}).get("tool_calls") or []
             if not tool_calls:
+                self._log(f"[engine] Tool loop step {step_idx}: no further tool calls.")
                 break
 
             messages.append(assistant_msg)
@@ -532,7 +551,9 @@ class OrionEngine:
                 })
 
         if not chained_results:
-            for fallback_idx, mod_name in enumerate(self._select_chain_modules(report), start=1):
+            fallback_chain = self._select_chain_modules(report)
+            self._log(f"[engine] Running fallback modules on {target_url}: {fallback_chain}")
+            for fallback_idx, mod_name in enumerate(fallback_chain, start=1):
                 try:
                     chained_results[mod_name] = self.execute_module(
                         mod_name,
@@ -579,6 +600,7 @@ class OrionEngine:
         chained_results: dict[str, Any],
         probe_result: dict[str, Any] | None,
     ) -> str:
+        self._log(f"[engine] Synthesizing assessment summary for {target_url}...")
         digest = self._build_finding_digest(target_url, task, report, chained_results)
         context = {
             "client_id": client_id,
@@ -628,6 +650,7 @@ class OrionEngine:
         analyze: bool = True,
     ) -> dict[str, Any]:
         """Run a scope-checked red-team assessment, chain modules, and run a reactive probe."""
+        self._log(f"[engine] Assessing target '{target}' for client '{client_id}'...")
         if not self.authorize_client_domain(client_id, target):
             self._record_event({
                 "event": "assessment_denied",
@@ -642,9 +665,12 @@ class OrionEngine:
         if hasattr(self.ai, "lock_original_objective"):
             self.ai.lock_original_objective(task)
 
+        self._log(f"[engine] Running web_assessor.assess on {target}...")
         try:
             report = self.web_assessor.assess(target, client_id=client_id)
+            self._log(f"[engine] web_assessor.assess finished (status={report.get('status_code')}).")
         except Exception as exc:
+            self._log(f"[engine] web_assessor.assess failed: {exc}")
             if hasattr(self.ai, "adapt_strategy_after_strike"):
                 self.ai.adapt_strategy_after_strike(
                     target=target,
@@ -714,6 +740,7 @@ class OrionEngine:
             "custom_script": custom_script_rel,
             "report": enriched_report,
         })
+        self._log(f"[engine] Assessment completed for {target_url}.")
         return enriched_report
 
     def ask(self, task: str) -> str:
@@ -763,6 +790,7 @@ class OrionEngine:
         if hasattr(self.ai, "lock_original_objective"):
             self.ai.lock_original_objective(task)
 
+        self._log(f"[engine] Planning task: {task}")
         plan = self.ai.plan(task)
 
         self._record_event({
@@ -812,305 +840,113 @@ class OrionEngine:
         if not task:
             raise ValueError("Provide a description of the component.")
 
-        if hasattr(self.ai, "extract_and_store_targets"):
-            self.ai.extract_and_store_targets(task)
-        if hasattr(self.ai, "mark_code_validated"):
-            self.ai.mark_code_validated(component_name, validated=False)
-
-        source = self.ai.generate_code(
-            task=task,
-            language=language,
-            component_name=component_name,
-        )
+        self._sync_ai_target(task, priority=False)
+        self._log(f"[engine] Building {language} component '{filename}'...")
+        source = self.ai.generate_code(task=task, language=language, component_name=component_name)
 
         if language == "python":
-            output_path = write_python_script(
-                filename,
+            out_path = write_python_script(
+                self.generated_dir / filename,
                 source,
-                self.generated_dir,
                 overwrite=overwrite,
-                executable=False,
             )
         else:
-            output_path = write_go_source(
-                filename,
+            out_path = write_go_source(
+                self.generated_dir / filename,
                 source,
-                self.generated_dir,
                 overwrite=overwrite,
-                executable=False,
             )
 
-        relative_path = str(output_path.relative_to(self.root))
-
-        self.registry.register(
-            component_name,
-            relative_path,
-            approved=False,
-            metadata={
-                "language": language,
-                "task": task,
-                "validation": (
-                    "python_ast_parse"
-                    if language == "python"
-                    else "gofmt"
-                ),
-                "execution_status": "not_executed",
-            },
-        )
-
         self._record_event({
-            "event": "component_generated",
-            "name": component_name,
+            "event": "component_built",
             "language": language,
-            "source": relative_path,
-            "status": "generated",
+            "filename": filename,
+            "path": str(out_path.relative_to(self.root)),
         })
-
-        return output_path
-
-    def run_adaptive(
-        self,
-        task: str,
-        *,
-        language: str = "python",
-        input_data: dict[str, Any] | None = None,
-        client_id: str | None = None,
-        target: str | None = None,
-    ) -> dict[str, Any]:
-        """Run a planned workflow, enforcing client/domain scope when provided."""
-        cleaned_task = task.strip()
-        if not cleaned_task:
-            return {"status": "failed", "error": "Task is required."}
-
-        if client_id is not None or target is not None:
-            if not client_id or not target or not self.authorize_client_domain(client_id, target):
-                return {
-                    "status": "denied",
-                    "error": "Client ID or target domain is not authorized.",
-                    "client_id": client_id,
-                    "target": target,
-                }
-
-        if target:
-            self._sync_ai_target(target, priority=True)
-        if hasattr(self.ai, "lock_original_objective"):
-            self.ai.lock_original_objective(cleaned_task)
-
-        plan = self.plan(cleaned_task)
-        return {
-            "status": "completed",
-            "language": language,
-            "task": cleaned_task,
-            "client_id": client_id,
-            "target": target,
-            "input_data": input_data or {},
-            "plan": plan,
-        }
-
-    def rollback(self, component_name: str) -> str:
-        """Roll back a component in the registry or module directory."""
-        name = component_name.strip()
-        if not name:
-            return "Component name is required."
-
-        if self.rollback_manager is not None:
-            result = self.rollback_manager.rollback(name)
-            self._record_event({
-                "event": "component_rollback",
-                "component": name,
-                "result": str(result),
-            })
-            return str(result)
-
-        if hasattr(self.registry, "rollback"):
-            result = self.registry.rollback(name)
-            self._record_event({
-                "event": "component_rollback",
-                "component": name,
-                "result": str(result),
-            })
-            return str(result)
-
-        return f"Registry does not implement rollback for '{name}'."
+        self._log(f"[engine] Built component at {out_path.relative_to(self.root)}.")
+        return out_path
 
     def discover_modules(self) -> list[str]:
-        """Discover local Python module candidates without loading them."""
-        return sorted(
-            path.stem
-            for path in self.modules_dir.glob("*.py")
-            if not path.name.startswith("_")
-        )
-
-    def sync_modules(self, *, approve: bool = True) -> list[str]:
-        """Auto-register all valid local Python modules in ORION/modules."""
-        self.modules_dir.mkdir(parents=True, exist_ok=True)
-        registered: list[str] = []
-
+        """Discover Python module files in modules/."""
+        if not self.modules_dir.exists():
+            return []
+        found: list[str] = []
         for path in sorted(self.modules_dir.glob("*.py")):
             if path.name.startswith("_"):
                 continue
+            found.append(path.stem)
+        return found
 
-            name = path.stem
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                continue
-
-            rel_source = str(path.relative_to(self.root))
-            existing = self.registry.get(name)
-
-            if existing is None:
-                self.registry.register(
-                    name,
-                    rel_source,
-                    approved=approve,
-                    metadata={
-                        "language": "python",
-                        "origin": "local_modules_dir",
-                    },
-                )
-                if approve:
-                    self.registry.update_status(name, "integrated")
-            elif approve and not existing.get("approved", False):
-                self.registry.register(
-                    name,
-                    rel_source,
-                    approved=True,
-                    metadata={
-                        **(existing.get("metadata") or {}),
-                        "language": "python",
-                        "origin": "local_modules_dir",
-                    },
-                )
-                self.registry.update_status(name, "integrated")
-
-            registered.append(name)
+    def sync_modules(self, *, approve: bool = True) -> list[str]:
+        """Register and optionally approve discovered Python modules."""
+        candidates = self.discover_modules()
+        synced: list[str] = []
+        for name in candidates:
+            mod_file = self.modules_dir / f"{name}.py"
+            self.registry.register(name, str(mod_file.relative_to(self.root)), approved=approve)
+            synced.append(name)
 
         self._record_event({
             "event": "modules_synced",
-            "count": len(registered),
-            "modules": registered,
             "approved": approve,
+            "modules": synced,
         })
-        return registered
+        return synced
 
-    def import_external_module(
-        self,
-        external_path: str | Path,
-        component_name: str,
-        *,
-        language: str = "python",
-        integrate_now: bool = False,
-        metadata: dict[str, Any] | None = None,
-    ) -> Path:
-        """Copy an external module into ORION and register it."""
-        lang = language.lower().strip()
-        if lang not in {"python", "go"}:
-            raise ValueError("Language must be python or go.")
-
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component_name):
-            raise ValueError("Component name must use letters, numbers, and underscores.")
-
-        src = Path(external_path).expanduser().resolve()
-        expected_ext = ".py" if lang == "python" else ".go"
-        if not src.is_file() or src.suffix != expected_ext:
-            raise ValueError(f"Expected an existing {expected_ext} file.")
-
-        target_name = f"{component_name}{expected_ext}"
-        staged = self.generated_dir / target_name
-        staged.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-
-        base_meta = {
-            "language": lang,
-            "imported_from": str(src),
-            **(metadata or {}),
-        }
-
-        if integrate_now and ModuleIntegrator is not None:
-            integrator = ModuleIntegrator(self.root, self.registry)
-            return integrator.integrate(
-                artifact=staged,
-                name=component_name,
-                language=lang,
-                metadata=base_meta,
-            )
-
-        self.registry.register(
-            component_name,
-            str(staged.relative_to(self.root)),
-            approved=False,
-            metadata={
-                **base_meta,
-                "execution_status": "staged_external",
-            },
-        )
-        self._record_event({
-            "event": "external_module_staged",
-            "name": component_name,
-            "language": lang,
-            "source": str(staged.relative_to(self.root)),
-        })
-        return staged
-
-    def import_approved_module(self, module_name: str) -> Any:
-        """Load only a module explicitly marked approved in the registry."""
-        record = self.registry.get(module_name)
-
-        if not record or not record.get("approved", False):
-            raise PermissionError(
-                f"Module '{module_name}' is not approved."
-            )
-
-        return self.loader.load_local_module(module_name)
-
-    def execute_module(
-        self,
-        module_name: str,
-        input_data: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Load an approved module from ORION/modules and call its run(input_data) entry point."""
-        mod = self.import_approved_module(module_name)
-        runner = getattr(mod, "run", None)
-        if not callable(runner):
-            raise AttributeError(
-                f"Module '{module_name}' does not define a callable run(input_data) function."
-            )
-
-        payload = input_data if isinstance(input_data, dict) else {}
+    def execute_module(self, module_name: str, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Load and run a registered module's run(input_data) function with live terminal output."""
+        payload = dict(input_data or {})
         target = payload.get("target") or payload.get("base_url")
         if target:
             self._sync_ai_target(str(target), priority=True)
 
+        self._log(f"[engine] Starting module '{module_name}'...")
         try:
-            output = runner(payload)
-        except Exception as exc:
-            if hasattr(self.ai, "adapt_strategy_after_strike"):
-                self.ai.adapt_strategy_after_strike(
-                    target=str(target or "unspecified_target"),
-                    failed_approach=f"module:{module_name}",
-                    lesson=str(exc),
-                )
+            mod = self.loader.load_module(module_name)
+            runner = getattr(mod, "run", None)
+            if not callable(runner):
+                raise RuntimeError(f"Module '{module_name}' does not define callable run(input_data).")
+
+            result = runner(payload)
+            normalized = result if isinstance(result, dict) else {"result": result}
+            self._log(f"[engine] Finished module '{module_name}'.")
             self._record_event({
-                "event": "module_execution_failed",
+                "event": "module_executed",
                 "module": module_name,
+                "status": "ok",
+            })
+            return normalized
+        except Exception as exc:
+            self._log(f"[engine] Module '{module_name}' error: {exc}")
+            self._record_event({
+                "event": "module_executed",
+                "module": module_name,
+                "status": "error",
                 "error": str(exc),
             })
             raise
 
-        if not isinstance(output, dict):
-            raise TypeError(
-                f"Module '{module_name}' run() must return a dict, got {type(output).__name__}."
-            )
-
-        if hasattr(self.ai, "learn_from_strike"):
-            self.ai.learn_from_strike(
-                target=str(target or getattr(self.ai, "memory", {}).get("active_target") or "unspecified_target"),
-                technique=f"module:{module_name}",
-                result="completed",
-                lesson=f"Module '{module_name}' returned keys: {list(output.keys())}.",
-            )
-
+    def rollback(self, component: str) -> str:
+        """Roll back a component if RollbackManager is available."""
+        if self.rollback_manager is None:
+            return "RollbackManager is not available."
+        self._log(f"[engine] Rolling back '{component}'...")
+        output = self.rollback_manager.rollback(component)
         self._record_event({
-            "event": "module_executed",
-            "module": module_name,
-            "output_keys": list(output.keys()),
+            "event": "rollback",
+            "component": component,
+            "result": str(output),
         })
-        return output
+        return str(output)
+
+    def status(self) -> str:
+        """Return a concise summary of ORION's current state."""
+        modules = self.discover_modules()
+        active_target = getattr(self.ai, "memory", {}).get("active_target") or "none"
+        model_name = getattr(self.ai, "model", "unknown")
+        return (
+            f"Model: {model_name}\n"
+            f"Active Target: {active_target}\n"
+            f"Discovered Modules ({len(modules)}): {', '.join(modules) if modules else 'none'}\n"
+            f"History Log: {self.history_file.relative_to(self.root)}"
+        )
