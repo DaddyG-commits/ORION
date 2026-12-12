@@ -56,6 +56,11 @@ class OrionEngine:
             if RollbackManager is not None
             else None
         )
+        self.integrator = (
+            ModuleIntegrator(self.root, self.registry)
+            if ModuleIntegrator is not None
+            else None
+        )
 
         self.modules_dir = self.root / "modules"
         self.modules_dir.mkdir(parents=True, exist_ok=True)
@@ -780,173 +785,154 @@ class OrionEngine:
             raise
 
     def plan(self, task: str) -> dict[str, Any]:
-        """Generate and record a structured engineering plan."""
+        """Generate and record a structured plan for a task."""
         task = task.strip()
         if not task:
-            raise ValueError("Please provide a task to plan.")
+            raise ValueError("A task is required to build a plan.")
 
         if hasattr(self.ai, "extract_and_store_targets"):
             self.ai.extract_and_store_targets(task)
-        if hasattr(self.ai, "lock_original_objective"):
-            self.ai.lock_original_objective(task)
+        if hasattr(self.ai, "record_objective"):
+            self.ai.record_objective(task)
 
-        self._log(f"[engine] Planning task: {task}")
-        plan = self.ai.plan(task)
-
+        self._log("[engine] Generating structured plan...")
         self._record_event({
-            "event": "engineering_plan",
+            "event": "plan_started",
             "task": task,
-            "plan": plan,
         })
-
-        return plan
-
-    def build_component(
-        self,
-        language: str,
-        filename: str,
-        task: str,
-        *,
-        overwrite: bool = False,
-    ) -> Path:
-        """
-        Generate and save a Python or Go source artifact.
-
-        This does not execute, import, or automatically integrate
-        the generated component.
-        """
-        language = language.lower().strip()
-        task = task.strip()
-
-        if language not in {"python", "go"}:
-            raise ValueError("Language must be python or go.")
-
-        expected_extension = ".py" if language == "python" else ".go"
-
-        if (
-            not filename.endswith(expected_extension)
-            or Path(filename).name != filename
-            or filename.startswith(".")
-        ):
-            raise ValueError(
-                f"Filename must be a plain {expected_extension} filename."
-            )
-
-        component_name = Path(filename).stem
-
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component_name):
-            raise ValueError("Component name must use letters, numbers, and underscores.")
-
-        if not task:
-            raise ValueError("Provide a description of the component.")
-
-        self._sync_ai_target(task, priority=False)
-        self._log(f"[engine] Building {language} component '{filename}'...")
-        source = self.ai.generate_code(task=task, language=language, component_name=component_name)
-
-        if language == "python":
-            out_path = write_python_script(
-                self.generated_dir / filename,
-                source,
-                overwrite=overwrite,
-            )
-        else:
-            out_path = write_go_source(
-                self.generated_dir / filename,
-                source,
-                overwrite=overwrite,
-            )
-
-        self._record_event({
-            "event": "component_built",
-            "language": language,
-            "filename": filename,
-            "path": str(out_path.relative_to(self.root)),
-        })
-        self._log(f"[engine] Built component at {out_path.relative_to(self.root)}.")
-        return out_path
-
-    def discover_modules(self) -> list[str]:
-        """Discover Python module files in modules/."""
-        if not self.modules_dir.exists():
-            return []
-        found: list[str] = []
-        for path in sorted(self.modules_dir.glob("*.py")):
-            if path.name.startswith("_"):
-                continue
-            found.append(path.stem)
-        return found
-
-    def sync_modules(self, *, approve: bool = True) -> list[str]:
-        """Register and optionally approve discovered Python modules."""
-        candidates = self.discover_modules()
-        synced: list[str] = []
-        for name in candidates:
-            mod_file = self.modules_dir / f"{name}.py"
-            self.registry.register(name, str(mod_file.relative_to(self.root)), approved=approve)
-            synced.append(name)
-
-        self._record_event({
-            "event": "modules_synced",
-            "approved": approve,
-            "modules": synced,
-        })
-        return synced
-
-    def execute_module(self, module_name: str, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Load and run a registered module's run(input_data) function with live terminal output."""
-        payload = dict(input_data or {})
-        target = payload.get("target") or payload.get("base_url")
-        if target:
-            self._sync_ai_target(str(target), priority=True)
-
-        self._log(f"[engine] Starting module '{module_name}'...")
         try:
-            mod = self.loader.load_module(module_name)
-            runner = getattr(mod, "run", None)
-            if not callable(runner):
-                raise RuntimeError(f"Module '{module_name}' does not define callable run(input_data).")
-
-            result = runner(payload)
-            normalized = result if isinstance(result, dict) else {"result": result}
-            self._log(f"[engine] Finished module '{module_name}'.")
+            plan_obj = self.ai.plan(task)
             self._record_event({
-                "event": "module_executed",
-                "module": module_name,
-                "status": "ok",
+                "event": "plan_completed",
+                "task": task,
+                "steps_count": len(plan_obj.get("steps") or []),
             })
-            return normalized
+            self._log("[engine] Plan generated.")
+            return plan_obj
         except Exception as exc:
-            self._log(f"[engine] Module '{module_name}' error: {exc}")
+            self._log(f"[engine] Plan generation failed: {exc}")
             self._record_event({
-                "event": "module_executed",
-                "module": module_name,
-                "status": "error",
+                "event": "plan_failed",
+                "task": task,
                 "error": str(exc),
             })
             raise
 
-    def rollback(self, component: str) -> str:
-        """Roll back a component if RollbackManager is available."""
-        if self.rollback_manager is None:
-            return "RollbackManager is not available."
-        self._log(f"[engine] Rolling back '{component}'...")
-        output = self.rollback_manager.rollback(component)
-        self._record_event({
-            "event": "rollback",
-            "component": component,
-            "result": str(output),
-        })
-        return str(output)
+    def discover_modules(self) -> list[str]:
+        if hasattr(self.loader, "discover"):
+            return list(self.loader.discover(self.modules_dir))
+        return [p.stem for p in sorted(self.modules_dir.glob("*.py")) if not p.name.startswith("_")]
 
-    def status(self) -> str:
-        """Return a concise summary of ORION's current state."""
-        modules = self.discover_modules()
-        active_target = getattr(self.ai, "memory", {}).get("active_target") or "none"
-        model_name = getattr(self.ai, "model", "unknown")
-        return (
-            f"Model: {model_name}\n"
-            f"Active Target: {active_target}\n"
-            f"Discovered Modules ({len(modules)}): {', '.join(modules) if modules else 'none'}\n"
-            f"History Log: {self.history_file.relative_to(self.root)}"
+    def sync_modules(self, approve: bool = True) -> list[str]:
+        candidates = self.discover_modules()
+        synced: list[str] = []
+        for mod_name in candidates:
+            mod_file = self.modules_dir / f"{mod_name}.py"
+            if not mod_file.exists():
+                continue
+            self.registry.register(
+                name=mod_name,
+                language="python",
+                source=str(mod_file.relative_to(self.root)),
+                approved=approve,
+            )
+            synced.append(mod_name)
+        return synced
+
+    def execute_module(self, module_name: str, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = dict(input_data or {})
+        target = payload.get("target") or payload.get("base_url") or (self.ai.memory or {}).get("active_target")
+        if target:
+            self._sync_ai_target(str(target), priority=True)
+
+        self._log(f"[engine] Executing module '{module_name}'...")
+        if hasattr(self.loader, "execute"):
+            result = self.loader.execute(module_name, payload)
+        else:
+            mod_path = self.modules_dir / f"{module_name}.py"
+            if not mod_path.exists():
+                raise FileNotFoundError(f"Module '{module_name}' not found.")
+            ns = self._intercept_exec(
+                mod_path.read_text(encoding="utf-8"),
+                str(mod_path),
+                {},
+                target=str(target) if target else None,
+                metadata={"module": module_name},
+            )
+            runner = ns.get("run")
+            if not callable(runner):
+                raise RuntimeError(f"Module '{module_name}' does not define run(input_data).")
+            raw = runner(payload)
+            result = raw if isinstance(raw, dict) else {"result": raw}
+
+        self._record_event({
+            "event": "module_executed",
+            "module": module_name,
+            "target": target,
+        })
+        self._log(f"[engine] Module '{module_name}' finished.")
+        return result
+
+    def run_adaptive(
+        self,
+        task: str,
+        *,
+        language: str = "python",
+        input_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        lang = (language or "python").strip().lower()
+        payload = dict(input_data or {"task": task})
+        if hasattr(self.ai, "extract_and_store_targets"):
+            self.ai.extract_and_store_targets(task)
+        active_target = (self.ai.memory or {}).get("active_target")
+        self._log(f"[engine] Running adaptive {lang} component for target={active_target}...")
+
+        slug = re.sub(r"[^a-zA-Z0-9_]+", "_", task.strip().lower()).strip("_")[:32] or "component"
+        if lang == "go":
+            source = self.ai.generate_code(task, language="go", component_name=slug)
+            out_path = write_go_source(self.generated_dir, slug, source)
+            return {
+                "status": "completed",
+                "language": "go",
+                "artifact": str(out_path.relative_to(self.root)),
+                "target": active_target,
+            }
+
+        source = self.ai.generate_code(task, language="python", component_name=slug)
+        ast.parse(source)
+        out_path = write_python_script(self.generated_dir, slug, source)
+        ns = self._intercept_exec(
+            source,
+            str(out_path),
+            {},
+            target=str(active_target) if active_target else None,
+            metadata={"language": "python", "task": task},
         )
+        runner = ns.get("run")
+        output = runner(payload) if callable(runner) else {"generated": True}
+        return {
+            "status": "completed",
+            "language": "python",
+            "artifact": str(out_path.relative_to(self.root)),
+            "target": active_target,
+            "output": output,
+        }
+
+    def rollback(self, component_name: str) -> str:
+        if self.rollback_manager and hasattr(self.rollback_manager, "rollback"):
+            return str(self.rollback_manager.rollback(component_name))
+        self.registry.unregister(component_name)
+        return f"Unregistered component '{component_name}'."
+
+    def status(self) -> dict[str, Any]:
+        mem = getattr(self.ai, "memory", {}) or {}
+        return {
+            "provider": getattr(self.ai, "provider_name", "unknown"),
+            "model": getattr(self.ai, "model", "unknown"),
+            "active_target": mem.get("active_target"),
+            "targets_count": len(mem.get("targets") or []),
+            "strikes_count": len(mem.get("strikes") or []),
+            "lessons_count": len(mem.get("lessons_learned") or []),
+            "continuous_mode": mem.get("continuous_mode", True),
+            "registered_modules_count": len(self.registry.list_modules()),
+        }
