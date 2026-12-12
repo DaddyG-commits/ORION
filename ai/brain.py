@@ -296,15 +296,27 @@ class OllamaBrain:
             "ORION_OLLAMA_URL",
             "http://127.0.0.1:11434",
         ).rstrip("/")
-        self.model = os.getenv("ORION_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        self.model = os.getenv("ORION_OLLAMA_MODEL", "orion-rana")
         self.provider_name = "Ollama (local)"
         self.timeout = float(
-            os.getenv("ORION_OLLAMA_TIMEOUT", "240")
+            os.getenv("ORION_OLLAMA_TIMEOUT", "300")
         )
         self.chunk_timeout = float(
-            os.getenv("ORION_OLLAMA_CHUNK_TIMEOUT", "90")
+            os.getenv("ORION_OLLAMA_CHUNK_TIMEOUT", "300")
         )
         self.keep_alive = os.getenv("ORION_OLLAMA_KEEP_ALIVE", "15m")
+        self.show_thinking = os.getenv("ORION_SHOW_THINKING", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self.stream_content = os.getenv("ORION_STREAM_CONTENT", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         self.ask_max_tokens = int(os.getenv("ORION_ASK_MAX_TOKENS", "512"))
         self.assess_max_tokens = int(os.getenv("ORION_ASSESS_MAX_TOKENS", "1152"))
         self.plan_max_tokens = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1024"))
@@ -320,6 +332,10 @@ class OllamaBrain:
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "orion_memory.json"),
         )
         self.memory: dict[str, Any] = self._load_memory()
+
+    @staticmethod
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
 
     def _default_memory(self) -> dict[str, Any]:
         return {
@@ -470,12 +486,14 @@ class OllamaBrain:
         )
         self.memory["progress_steps"] = steps
         self._save_memory()
+        self._log(f"[orion step {step_number}] {status}" + (f" — {notes}" if notes else ""))
 
     def record_bottleneck(self, name: str, reason: str, impact: str = "high") -> None:
         bottlenecks: list[dict[str, Any]] = list(self.memory.get("bottlenecks") or [])
         bottlenecks.append({"name": name, "reason": reason, "impact": impact})
         self.memory["bottlenecks"] = bottlenecks
         self._save_memory()
+        self._log(f"[orion bottleneck] {name} ({impact}): {reason}")
 
     def record_strike(
         self,
@@ -503,6 +521,7 @@ class OllamaBrain:
             self.memory["lessons_learned"] = lessons
 
         self._save_memory()
+        self._log(f"[orion strike] {target} :: {action} -> {outcome}" + (f" | {learned}" if learned else ""))
         return entry
 
     def learn_from_strike(
@@ -566,9 +585,7 @@ class OllamaBrain:
 
     @classmethod
     def _strip_thinking(cls, text: str) -> str:
-        # Remove completed <think>...</think> blocks
         cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-        # If truncated before </think>, strip from <think> onward
         cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
         cleaned = cleaned.strip()
 
@@ -697,7 +714,13 @@ Generated worker components must access the target network.
         num_predict: int = 512,
         temperature: float = 0.2,
         response_format: str | None = None,
+        show_thinking: bool | None = None,
+        stream_content: bool | None = None,
     ) -> str:
+        live_think = self.show_thinking if show_thinking is None else show_thinking
+        live_content = self.stream_content if stream_content is None else stream_content
+        emit_live = response_format != "json"
+
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": True,
@@ -712,13 +735,18 @@ Generated worker components must access the target network.
         if response_format:
             payload["format"] = response_format
 
-        chunks: list[str] = []
+        content_chunks: list[str] = []
+        thinking_chunks: list[str] = []
+        in_thinking = False
+        in_content = False
+
+        self._log(f"[orion] Querying {self.model} (timeout={self.chunk_timeout:.0f}s)...")
 
         with requests.post(
             f"{self.base_url}/api/chat",
             json=payload,
             stream=True,
-            timeout=(10.0, self.chunk_timeout),
+            timeout=(15.0, self.chunk_timeout),
         ) as response:
             response.raise_for_status()
 
@@ -728,24 +756,47 @@ Generated worker components must access the target network.
 
                 data = json.loads(raw_line)
                 msg = data.get("message") or {}
-                piece = msg.get("content")
-                if isinstance(piece, str) and piece:
-                    chunks.append(piece)
+
+                thinking_piece = msg.get("thinking")
+                if isinstance(thinking_piece, str) and thinking_piece:
+                    thinking_chunks.append(thinking_piece)
+                    if emit_live and live_think:
+                        if not in_thinking:
+                            print("\n[thinking] ", end="", flush=True)
+                            in_thinking = True
+                        print(thinking_piece, end="", flush=True)
+
+                content_piece = msg.get("content")
+                if isinstance(content_piece, str) and content_piece:
+                    if in_thinking and emit_live and live_think:
+                        print("\n", end="", flush=True)
+                        in_thinking = False
+                    if emit_live and live_content and not in_content:
+                        print("[output] ", end="", flush=True)
+                        in_content = True
+                    content_chunks.append(content_piece)
+                    if emit_live and live_content:
+                        print(content_piece, end="", flush=True)
 
                 if data.get("done"):
                     break
 
-        raw_content = "".join(chunks).strip()
-        if not raw_content:
+        if emit_live and (in_thinking or in_content):
+            print("", flush=True)
+
+        raw_content = "".join(content_chunks).strip()
+        raw_thinking = "".join(thinking_chunks).strip()
+
+        if not raw_content and not raw_thinking:
             raise RuntimeError("Ollama returned an empty response.")
 
         if response_format == "json":
             return raw_content
 
-        cleaned = self._strip_thinking(raw_content)
+        cleaned = self._strip_thinking(raw_content) if raw_content else ""
         if not cleaned:
             raise RuntimeError(
-                "Model response contained only reasoning output and hit the token limit."
+                "Model response contained only reasoning output or hit the token limit."
             )
 
         return cleaned
@@ -753,4 +804,236 @@ Generated worker components must access the target network.
     def chat_with_tools(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str,
+        tools: list[dict[str, Any]],
+        *,
+        num_predict: int | None = None,
+        temperature: float = 0.1,
+    ) -> dict[str, Any]:
+        """Send messages and tool definitions to Ollama /api/chat and return the assistant message."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": True,
+            "keep_alive": self.keep_alive,
+            "messages": messages,
+            "tools": tools,
+            "options": {
+                "temperature": temperature,
+                "num_predict": num_predict if num_predict is not None else self.ask_max_tokens,
+            },
+        }
+
+        self._log(f"[orion] Tool dispatch via {self.model}...")
+        response = requests.post(
+            f"{self.base_url}/api/chat",
+            json=payload,
+            timeout=(15.0, self.timeout),
+        )
+        response.raise_for_status()
+        data = response.json() if response.content else {}
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, dict):
+            return {"role": "assistant", "content": ""}
+
+        thinking_text = message.get("thinking")
+        if isinstance(thinking_text, str) and thinking_text.strip() and self.show_thinking:
+            self._log(f"[thinking] {thinking_text.strip()}")
+
+        if isinstance(message.get("content"), str):
+            message["content"] = self._strip_thinking(message["content"])
+
+        return message
+
+    def ask(self, task: str, *, max_tokens: int | None = None) -> str:
+        if not task.strip():
+            return "Please provide a task."
+
+        self.extract_and_store_targets(task)
+        token_budget = max_tokens if max_tokens is not None else self.ask_max_tokens
+
+        return self._chat(
+            [
+                {
+                    "role": "system",
+                    "content": self._system_prompt(),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Respond directly and concisely as ORION without meta-commentary "
+                        "or internal monologue.\n\n" + task.strip()
+                    ),
+                },
+            ],
+            num_predict=token_budget,
+        )
+
+    def assess_summary(
+        self,
+        context_payload: dict[str, Any] | str,
+        task: str = "",
+    ) -> str:
+        self.extract_and_store_targets(context_payload)
+        if task:
+            self.extract_and_store_targets(task)
+
+        serialized = (
+            json.dumps(context_payload, indent=2, default=str)
+            if isinstance(context_payload, dict)
+            else str(context_payload)
+        )
+        prompt = (
+            "Provide a concise, direct red-team assessment with no preamble or "
+            "reasoning commentary. Use four complete sections:\n"
+            "1. Exposure\n"
+            "2. Missing Protections\n"
+            "3. TLS/Cookies/CORS\n"
+            "4. Attack Plan\n\n"
+            f"Assessment Evidence & Chained Outputs:\n{serialized}"
+        )
+        if task.strip():
+            prompt += f"\n\nClient Task:\n{task.strip()}"
+
+        return self.ask(prompt, max_tokens=self.assess_max_tokens)
+
+    def plan(self, task: str) -> dict[str, Any]:
+        if not task.strip():
+            raise ValueError("A task is required.")
+
+        self.extract_and_store_targets(task)
+        self.record_objective(task)
+
+        prompt = f"""
+Analyze this task:
+
+{task}
+
+Return a single valid JSON object only with these exact keys:
+{{
+  "summary": "objective",
+  "bottlenecks": [
+    {{
+      "name": "bottleneck",
+      "impact": "low, medium, or high",
+      "reason": "explanation"
+    }}
+  ],
+  "steps": [
+    {{
+      "step": 1,
+      "action": "action",
+      "purpose": "purpose"
+    }}
+  ],
+  "components_needed": [
+    {{
+      "name": "component name",
+      "language": "python",
+      "purpose": "purpose"
+    }}
+  ],
+  "validation": [
+    "validation requirement"
+  ],
+  "assumptions": [
+    "assumption"
+  ]
+}}
+
+Rules:
+- Output one valid JSON object only.
+"""
+        raw = self._chat(
+            [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": prompt.strip()},
+            ],
+            num_predict=self.plan_max_tokens,
+            temperature=0.2,
+            response_format="json",
+            show_thinking=False,
+            stream_content=False,
+        )
+        return self._extract_json_object(raw)
+
+    def generate_code(
+        self,
+        task: str,
+        *,
+        language: str = "python",
+        component_name: str = "worker",
+        max_tokens: int | None = None,
+    ) -> str:
+        self.extract_and_store_targets(task)
+        budget = max_tokens if max_tokens is not None else self.code_max_tokens
+        prompt = (
+            f"Write a clean, self-contained {language} component named '{component_name}' "
+            f"for this task:\n\n{task.strip()}\n\n"
+            "Return code only without conversational filler."
+        )
+        return self._chat(
+            [
+                {"role": "system", "content": self._system_prompt()},
+                {"role": "user", "content": prompt},
+            ],
+            num_predict=budget,
+            temperature=0.2,
+        )
+
+    def run_continuous_campaign(
+        self,
+        task: str,
+        targets: list[str] | None = None,
+    ) -> dict[str, Any]:
+        self.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
+        self.lock_original_objective(task)
+        self.extract_and_store_targets(task)
+
+        target_list = list(targets or [])
+        for t in target_list:
+            self.remember_target(t, priority=True)
+
+        active = self.memory.get("active_target") or (target_list[0] if target_list else "unspecified")
+        self._log(f"[orion campaign] Starting continuous plan for target={active}")
+        plan_data = self.plan(f"{task} (Target: {active})")
+        steps = plan_data.get("steps") or []
+
+        results: list[dict[str, Any]] = []
+        for idx, step_obj in enumerate(steps, start=1):
+            step_num = step_obj.get("step", idx) if isinstance(step_obj, dict) else idx
+            action = step_obj.get("action", str(step_obj)) if isinstance(step_obj, dict) else str(step_obj)
+            purpose = step_obj.get("purpose", "") if isinstance(step_obj, dict) else ""
+
+            self.log_step_progress(int(step_num), status="in_progress", notes=action)
+            attempt = 0
+            outcome = "completed"
+            while attempt < self.max_step_retries:
+                attempt += 1
+                try:
+                    self._log(f"[orion step {step_num}] Attempt {attempt}/{self.max_step_retries}: {action}")
+                    self.log_step_progress(int(step_num), status="completed", notes=f"{action} ({purpose})".strip())
+                    break
+                except Exception as exc:
+                    outcome = f"retry_after_error:{exc}"
+                    self.adapt_strategy_after_strike(
+                        active,
+                        failed_approach=action,
+                        lesson=str(exc),
+                    )
+                    if attempt >= self.max_step_retries:
+                        self.log_step_progress(int(step_num), status="failed", notes=str(exc))
+
+            strike = self.record_strike(
+                target=active,
+                action=action,
+                outcome=outcome,
+                learned=purpose,
+            )
+            results.append(strike)
+
+        return {
+            "target": active,
+            "objective": task,
+            "plan": plan_data,
+            "completed_steps": results,
+        }
