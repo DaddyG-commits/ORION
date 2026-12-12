@@ -291,14 +291,14 @@ class OllamaBrain:
         re.IGNORECASE,
     )
 
-        _DRAFT_LINE_RE = re.compile(
-            r"^\s*\*?\s*(?:"
-            r"let's draft|wait,|actually:|decision:|best approach:|"
-            r"constraint check:|safety/authorization:|refinement:|correction:|"
-            r"given\s+\"respond\s+directly"
-            r")",
-            re.IGNORECASE,
-        )
+    _DRAFT_LINE_RE = re.compile(
+        r"^\s*\*?\s*(?:"
+        r"let's draft|wait,|actually:|decision:|best approach:|"
+        r"constraint check:|safety/authorization:|refinement:|correction:|"
+        r"given\s+\"respond\s+directly"
+        r")",
+        re.IGNORECASE,
+    )
 
     def __init__(self, memory_path: str | None = None) -> None:
         self.base_url = os.getenv(
