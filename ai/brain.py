@@ -371,7 +371,6 @@ class OllamaBrain:
                     base.update(loaded)
             except (OSError, json.JSONDecodeError):
                 pass
-        # Always start each application session with no carried-over target.
         base["active_target"] = None
         base["targets"] = []
         base["author"] = "DaddyG"
@@ -632,28 +631,86 @@ class OllamaBrain:
 
     @staticmethod
     def _extract_json_object(text: str) -> dict[str, Any]:
-        fenced = re.sub(r"^\s*```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("Ollama returned empty plan text.")
+
+        fenced = re.sub(r"^\s*```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         fenced = re.sub(r"\s*```\s*$", "", fenced).strip()
 
         decoder = json.JSONDecoder()
-        try:
-            obj, _ = decoder.raw_decode(fenced)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
-
+        candidates: list[str] = [fenced]
         start = fenced.find("{")
-        while start != -1:
+        if start != -1:
+            candidates.append(fenced[start:])
+
+        for cand in candidates:
             try:
-                obj, _ = decoder.raw_decode(fenced[start:])
+                obj, _ = decoder.raw_decode(cand)
                 if isinstance(obj, dict):
                     return obj
             except json.JSONDecodeError:
                 pass
-            start = fenced.find("{", start + 1)
+
+            repaired = re.sub(r",\s*([}\]])", r"\1", cand)
+            open_braces = repaired.count("{") - repaired.count("}")
+            open_brackets = repaired.count("[") - repaired.count("]")
+            if open_brackets > 0:
+                repaired += "]" * open_brackets
+            if open_braces > 0:
+                repaired += "}" * open_braces
+            try:
+                obj, _ = decoder.raw_decode(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
 
         raise ValueError("Ollama did not return valid plan JSON.")
+
+    def _fallback_plan(self, task: str, reason: str = "") -> dict[str, Any]:
+        active = self.memory.get("active_target") or "target"
+        self._log(f"[orion plan] Using fallback structured plan for '{active}' ({reason}).")
+        return {
+            "summary": task,
+            "bottlenecks": [
+                {
+                    "name": "structured_json_format",
+                    "impact": "medium",
+                    "reason": reason or "Model output required fallback plan structure.",
+                }
+            ],
+            "steps": [
+                {
+                    "step": 1,
+                    "action": f"Map attack surface and endpoints for {active}",
+                    "purpose": "Identify exposed routes, login/admin panels, and authentication boundaries.",
+                },
+                {
+                    "step": 2,
+                    "action": f"Inspect headers, cookies, and session controls on {active}",
+                    "purpose": "Check security headers, cookie flags, and session handling weaknesses.",
+                },
+                {
+                    "step": 3,
+                    "action": f"Verify access control and admin panel exposure on {active}",
+                    "purpose": "Test authorization checks and gather reproducible evidence.",
+                },
+            ],
+            "components_needed": [
+                {
+                    "name": "web_assessor",
+                    "language": "python",
+                    "purpose": "Assess target headers, cookies, and endpoints.",
+                }
+            ],
+            "validation": [
+                "Confirm reproducible evidence for any reported finding.",
+            ],
+            "assumptions": [
+                "Target scope is authorized for testing.",
+            ],
+        }
 
     def _memory_context_block(self) -> str:
         active = self.memory.get("active_target") or "none"
@@ -749,7 +806,7 @@ ORION Go worker contract:
                 thinking_piece = msg.get("thinking")
                 if isinstance(thinking_piece, str) and thinking_piece:
                     thinking_chunks.append(thinking_piece)
-                    if emit_live and live_think:
+                    if live_think:
                         if not in_thinking:
                             print("\n[thinking] ", end="", flush=True)
                             in_thinking = True
@@ -757,7 +814,7 @@ ORION Go worker contract:
 
                 content_piece = msg.get("content")
                 if isinstance(content_piece, str) and content_piece:
-                    if in_thinking and emit_live and live_think:
+                    if in_thinking and live_think:
                         print("\n", end="", flush=True)
                         in_thinking = False
                     if emit_live and live_content and not in_content:
@@ -770,7 +827,7 @@ ORION Go worker contract:
                 if data.get("done"):
                     break
 
-        if emit_live and (in_thinking or in_content):
+        if in_thinking or (emit_live and in_content):
             print("", flush=True)
 
         raw_content = "".join(content_chunks).strip()
@@ -937,18 +994,35 @@ Return a single valid JSON object only with these exact keys:
 Rules:
 - Output one valid JSON object only.
 """
-        raw = self._chat(
-            [
-                {"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": prompt.strip()},
-            ],
-            num_predict=self.plan_max_tokens,
-            temperature=0.2,
-            response_format="json",
-            show_thinking=False,
-            stream_content=False,
-        )
-        return self._extract_json_object(raw)
+        budgets = [self.plan_max_tokens, max(self.plan_max_tokens * 2, 2560)]
+        last_err = ""
+        for attempt, budget in enumerate(budgets, start=1):
+            try:
+                raw = self._chat(
+                    [
+                        {"role": "system", "content": self._system_prompt()},
+                        {"role": "user", "content": prompt.strip()},
+                    ],
+                    num_predict=budget,
+                    temperature=0.2,
+                    response_format="json",
+                    show_thinking=self.show_thinking,
+                    stream_content=False,
+                )
+                parsed = self._extract_json_object(raw)
+                if not isinstance(parsed.get("steps"), list) or not parsed.get("steps"):
+                    raise ValueError("Plan JSON missing non-empty 'steps' list.")
+                parsed.setdefault("summary", task)
+                parsed.setdefault("bottlenecks", [])
+                parsed.setdefault("components_needed", [])
+                parsed.setdefault("validation", [])
+                parsed.setdefault("assumptions", [])
+                return parsed
+            except Exception as exc:
+                last_err = str(exc)
+                self._log(f"[orion plan] Attempt {attempt}/{len(budgets)} issue: {last_err}")
+
+        return self._fallback_plan(task, reason=last_err)
 
     def generate_code(
         self,
