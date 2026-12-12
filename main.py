@@ -12,7 +12,7 @@ from engine import OrionEngine
 
 console = Console()
 
-BANNER = r'''
+BANNER = r"""
    ██████╗ ██████╗ ██╗ ██████╗ ███╗   ██╗
   ██╔═══██╗██╔══██╗██║██╔═══██╗████╗  ██║
   ██║   ██║██████╔╝██║██║   ██║██╔██╗ ██║
@@ -20,9 +20,14 @@ BANNER = r'''
   ╚██████╔╝██║  ██║██║╚██████╔╝██║ ╚████║
    ╚═════╝ ╚═╝  ╚═╝╚═╝ ╚═════╝ ╚═╝  ╚═══╝
    ✦ ───── MODULAR AI ENGINEERING ───── ✦
-'''
+"""
 
 BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
+
+
+def _active_target(engine: OrionEngine) -> str:
+    mem = getattr(engine.ai, "memory", {}) or {}
+    return str(mem.get("active_target") or "none")
 
 
 def get_system_status(engine: OrionEngine) -> dict:
@@ -50,14 +55,15 @@ def show_header(engine: OrionEngine) -> None:
     for line, color in zip(BANNER.strip("\n").splitlines(), BANNER_COLORS):
         banner.append(line + "\n", style=f"bold {color}")
     console.print(banner)
+    console.print("  [dim]Scripted and developed by[/dim] [bold #a3e635]DaddyG[/bold #a3e635]\n")
 
-    active_target = (getattr(engine.ai, "memory", {}) or {}).get("active_target") or "none"
+    active_target = _active_target(engine)
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI engineering(Red Team)\n"
             f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
-            f"Target: [yellow]{escape(str(active_target))}[/yellow]",
+            f"Target: [yellow]{escape(active_target)}[/yellow]",
             border_style="cyan",
             expand=False,
         )
@@ -162,6 +168,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             console.print("[yellow]Usage: campaign <task>[/yellow]")
             return True
 
+        console.print(f"[cyan]Starting continuous campaign (target={escape(_active_target(engine))})...[/cyan]")
         if hasattr(engine.ai, "run_continuous_campaign"):
             campaign_res = engine.ai.run_continuous_campaign(task)
         else:
@@ -275,7 +282,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         language = parts[1].lower()
-        task = command.split(maxsplit=2)[2]
+        task = command.split(maxsplit=2)[2].strip()
 
         result = engine.run_adaptive(
             task,
@@ -295,8 +302,9 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
         client_id = parts[1]
         target = parts[2]
-        task = parts[3]
+        task = parts[3].strip()
 
+        console.print(f"[cyan]Running assessment on {escape(target)} (client={escape(client_id)})...[/cyan]")
         report = engine.assess_target(
             client_id=client_id,
             target=target,
