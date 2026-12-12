@@ -54,7 +54,7 @@ def show_header(engine: OrionEngine) -> None:
     active_target = (getattr(engine.ai, "memory", {}) or {}).get("active_target") or "none"
     console.print(
         Panel(
-            "[bold green]ORION[/bold green] • adaptive local AI engineering\n"
+            "[bold green]ORION[/bold green] • adaptive local AI engineering(Red Team)\n"
             f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
             f"Target: [yellow]{escape(str(active_target))}[/yellow]",
