@@ -832,13 +832,13 @@ class OrionEngine:
                 continue
             self.registry.register(
                 name=mod_name,
-                language="python",
                 source=str(mod_file.relative_to(self.root)),
-                approved=approve,
             )
+            if approve and hasattr(self.registry, "approve"):
+                self.registry.approve(mod_name)
             synced.append(mod_name)
         return synced
-
+        
     def execute_module(self, module_name: str, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(input_data or {})
         target = payload.get("target") or payload.get("base_url") or (self.ai.memory or {}).get("active_target")
