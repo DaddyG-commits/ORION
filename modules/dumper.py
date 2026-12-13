@@ -210,7 +210,7 @@ def _harvest_infrastructure_and_crypto_vaults():
         k
         for k in os.environ
         if any(w in k.upper() for w in ["AWS", "API_KEY", "SECRET", "TOKEN", "PASSWORD", "DATABASE"])
-        and not any(exc in k.upper() for exc in ["TELEGRAM", "BRUTEDOG_TG"])
+        and not any(exc in k.upper() for exc in ["TELEGRAM", "ORION_TG"])
     ]
     if sensitive_env_keys:
         cloud_configs.append(f"Discovered active environment secrets: {', '.join(sensitive_env_keys)}")
