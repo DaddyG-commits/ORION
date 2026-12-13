@@ -1,4 +1,8 @@
+from __future__ import annotations
+
+import os
 import shutil
+import uuid
 from pathlib import Path
 
 from core.registry import ModuleRegistry
@@ -7,7 +11,7 @@ from core.registry import ModuleRegistry
 class RollbackManager:
     """Restores a previous component or removes a newly integrated component."""
 
-    def __init__(self, root: Path, registry: ModuleRegistry) -> None:
+    def __init__(self, root: Path | str, registry: ModuleRegistry) -> None:
         self.root = Path(root).resolve()
         self.modules_dir = (self.root / "modules").resolve()
         self.backup_dir = (self.root / "backups" / "modules").resolve()
@@ -15,6 +19,19 @@ class RollbackManager:
 
         self.modules_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
+
+    def _atomic_restore(self, backup: Path, target: Path) -> None:
+        temp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        temporary = self.modules_dir / temp_name
+        try:
+            shutil.copy2(backup, temporary)
+            temporary.replace(target)
+        finally:
+            if temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
     def rollback(self, name: str) -> str:
         record = self.registry.get(name)
@@ -38,14 +55,13 @@ class RollbackManager:
         )
 
         if backups:
-            backup = backups[0]
-            shutil.copy2(backup, target)
+            self._atomic_restore(backups[0], target)
             result = f"Restored previous version of {name}."
         else:
             if target.exists():
                 target.unlink()
             result = f"Removed integrated component {name}."
 
-        self.registry.update_status(name, "rolled_back")
+        if hasattr(self.registry, "update_status"):
+            self.registry.update_status(name, "rolled_back")
         return result
-
