@@ -1,4 +1,5 @@
 import json
+import re
 
 from rich.console import Console
 from rich.markup import escape
@@ -23,6 +24,13 @@ BANNER = r"""
 """
 
 BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\^\[\[[0-9;?]*[a-zA-Z~]?")
+
+
+def _clean_terminal_input(raw: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub(" ", raw or "")
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
 
 
 def _active_target(engine: OrionEngine) -> str:
@@ -124,6 +132,41 @@ def display_result(result: dict) -> None:
     )
 
 
+def _render_campaign_summary(campaign_res: dict) -> None:
+    steps = campaign_res.get("completed_steps") or []
+    if steps:
+        table = Table(title="Campaign Step Evidence")
+        table.add_column("Action", style="cyan")
+        table.add_column("Outcome", style="green")
+        table.add_column("Evidence / Output")
+
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            ev = st.get("evidence_summary")
+            ev_text = (
+                json.dumps(ev, ensure_ascii=False, default=str)
+                if isinstance(ev, dict) and ev
+                else str(st.get("learned") or "")
+            )
+            table.add_row(
+                str(st.get("action") or ""),
+                str(st.get("outcome") or ""),
+                ev_text[:240],
+            )
+        console.print(table)
+
+    gen_comps = campaign_res.get("generated_components") or []
+    if gen_comps:
+        console.print(
+            Panel(
+                json.dumps(gen_comps, indent=2, ensure_ascii=False, default=str),
+                title="Generated Campaign Components",
+                border_style="magenta",
+            )
+        )
+
+
 def _execute_campaign_workflow(engine: OrionEngine, task: str, targets: list[str]) -> dict:
     if hasattr(engine, "run_campaign") and callable(engine.run_campaign):
         return engine.run_campaign(task, targets=targets)
@@ -148,6 +191,7 @@ def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]
 
     _show_target_bar(engine, "Phase 2/2: Continuous Execution")
     campaign_res = _execute_campaign_workflow(engine, task, targets)
+    _render_campaign_summary(campaign_res)
 
     _show_target_bar(engine, "Completed")
     console.print(
@@ -160,7 +204,8 @@ def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]
 
 
 def handle(engine: OrionEngine, command: str) -> bool:
-    parts = command.split(maxsplit=3)
+    clean_cmd = _clean_terminal_input(command)
+    parts = clean_cmd.split(maxsplit=3)
     if not parts:
         return True
 
@@ -209,7 +254,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "campaign":
-        task = command[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]):].strip()
         if not task:
             console.print("[yellow]Usage: campaign <task>[/yellow]")
             return True
@@ -221,6 +266,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         )
         _show_target_bar(engine, "Continuous Campaign")
         campaign_res = _execute_campaign_workflow(engine, task, detected_targets)
+        _render_campaign_summary(campaign_res)
 
         _show_target_bar(engine)
         console.print(
@@ -280,7 +326,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         module_name = parts[1]
-        raw_json = command.split(maxsplit=2)[2].strip() if len(command.split(maxsplit=2)) > 2 else ""
+        raw_json = clean_cmd.split(maxsplit=2)[2].strip() if len(clean_cmd.split(maxsplit=2)) > 2 else ""
         input_data: dict = {}
 
         if raw_json:
@@ -312,7 +358,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "plan":
-        task = command[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]):].strip()
 
         if not task:
             console.print("[yellow]Usage: plan <task>[/yellow]")
@@ -339,7 +385,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         language = parts[1].lower()
-        task = command.split(maxsplit=2)[2].strip()
+        task = clean_cmd.split(maxsplit=2)[2].strip()
         if hasattr(engine.ai, "extract_and_store_targets"):
             engine.ai.extract_and_store_targets(task)
         _show_target_bar(engine, f"Run ({language})")
@@ -413,6 +459,14 @@ def handle(engine: OrionEngine, command: str) -> bool:
                                 k: (v.get("status") if isinstance(v, dict) else "done")
                                 for k, v in chained.items()
                             },
+                            "module_summaries": {
+                                k: (
+                                    engine._summarize_evidence(v)
+                                    if hasattr(engine, "_summarize_evidence")
+                                    else v
+                                )
+                                for k, v in chained.items()
+                            },
                             "custom_script": custom_script,
                             "reactive_probe": reactive_probe,
                         },
@@ -435,7 +489,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "ask":
-        task = command[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]):].strip()
 
         if not task:
             console.print("[yellow]Usage: ask <task>[/yellow]")
@@ -450,7 +504,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             _run_auto_target_pipeline(engine, task, detected_targets)
             return True
     else:
-        task = command
+        task = clean_cmd
         detected_targets = (
             engine.ai.extract_and_store_targets(task)
             if hasattr(engine.ai, "extract_and_store_targets")
