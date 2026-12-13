@@ -164,7 +164,7 @@ def stream_proof(exploit_type, endpoint, payload, response_body, proof_data):
         return False
 
     sys.stdout.write(
-        f"\n{RED}{BOLD}[***] BRUTEDOG V8.8 — LIVE EXPLOIT VERIFIED: {str(exploit_type).upper()} [***]{RESET}\n"
+        f"\n{RED}{BOLD}[***] ORION v1.0 — LIVE EXPLOIT VERIFIED: {str(exploit_type).upper()} [***]{RESET}\n"
     )
     sys.stdout.write(f"  ├── Target Endpoint : {NEON_BLUE}{endpoint}{RESET}\n")
     sys.stdout.write(f"  ├── Injected Payload: {YELLOW}{json.dumps(payload, default=str)}{RESET}\n")
