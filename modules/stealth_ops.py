@@ -251,7 +251,7 @@ class StealthOperationsEngine:
 async def run_stealth_engine(target_host, paths_to_probe=None, persist_on_signal=False):
     terminal(
         f"\n{COLORS['MAGENTA']}"
-        f"[***] BRUTEDOG TRANSPORT & CONTROL ASSESSMENT (SECURETRANSPORT V8.6) "
+        f"[***] ORION TRANSPORT & CONTROL ASSESSMENT (SECURETRANSPORT V1.0) "
         f"[{target_host}] [***]"
         f"{COLORS['RESET']}"
     )
