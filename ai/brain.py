@@ -351,12 +351,22 @@ class OllamaBrain:
         re.IGNORECASE,
     )
 
+    @staticmethod
+    def _sanitize_ollama_url(raw_url: str | None) -> str:
+        val = (raw_url or "http://127.0.0.1:11434").strip()
+        md_match = re.match(r"^\[([^\]]+)\]\(([^)]+)\)$", val)
+        if md_match:
+            val = (md_match.group(2) or md_match.group(1)).strip()
+        val = val.strip("<>\"'[]() ").rstrip("/")
+        if not val:
+            return "http://127.0.0.1:11434"
+        if "://" not in val:
+            val = f"http://{val}"
+        return val.rstrip("/")
+
     def __init__(self, memory_path: str | None = None) -> None:
-        self.base_url = os.getenv(
-            "ORION_OLLAMA_URL",
-            "[http://127.0.0.1:11434](http://127.0.0.1:11434)",
-        ).rstrip("/")
-        self.model = os.getenv("ORION_OLLAMA_MODEL", "orion-rana")
+        self.base_url = self._sanitize_ollama_url(os.getenv("ORION_OLLAMA_URL"))
+        self.model = (os.getenv("ORION_OLLAMA_MODEL") or "orion-rana").strip()
         self.provider_name = "Ollama (local)"
         self.timeout = float(
             os.getenv("ORION_OLLAMA_TIMEOUT", "600")
@@ -1184,6 +1194,7 @@ Rules:
         )
 
         last_err = ""
+        code = ""
         for attempt in range(1, 3):
             prompt = base_prompt
             if last_err:
