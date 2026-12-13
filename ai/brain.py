@@ -442,7 +442,7 @@ class OllamaBrain:
             "continuous_mode": True,
         }
 
-            def _load_memory(self) -> dict[str, Any]:
+    def _load_memory(self) -> dict[str, Any]:
         base = self._default_memory()
         if os.path.exists(self.memory_path):
             try:
@@ -1174,7 +1174,7 @@ Rules:
 
         return self._fallback_plan(task, reason=last_err)
 
-     def generate_code(
+    def generate_code(
         self,
         task: str,
         *,
