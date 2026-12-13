@@ -442,14 +442,16 @@ class OllamaBrain:
             "continuous_mode": True,
         }
 
-    def _load_memory(self) -> dict[str, Any]:
+        def _load_memory(self) -> dict[str, Any]:
         base = self._default_memory()
         if os.path.exists(self.memory_path):
             try:
                 with open(self.memory_path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
-                    base.update(loaded)
+                    for key in base:
+                        if key in loaded and type(loaded[key]) is type(base[key]):
+                            base[key] = loaded[key]
             except (OSError, json.JSONDecodeError):
                 pass
         base["active_target"] = None
@@ -1172,7 +1174,7 @@ Rules:
 
         return self._fallback_plan(task, reason=last_err)
 
-    def generate_code(
+     def generate_code(
         self,
         task: str,
         *,
@@ -1227,6 +1229,9 @@ Rules:
                     self._log(f"[orion codegen] Attempt {attempt}/2 syntax error: {last_err}")
             else:
                 return code
+
+        if lang == "python" and last_err:
+            raise SyntaxError(f"Failed to generate valid Python after 2 attempts: {last_err}")
 
         return code
 
