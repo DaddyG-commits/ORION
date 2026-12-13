@@ -22,22 +22,23 @@ def validate_python_source(source: str) -> str:
 
 
 def write_python_script(
-    name: str,
+    name: str | Path,
     source: str,
-    output_dir: Path,
+    output_dir: str | Path,
     *,
-    overwrite: bool = False,
+    overwrite: bool = True,
     executable: bool = False,
     shebang: str = "#!/usr/bin/env python3",
 ) -> Path:
     """Write syntactically valid Python source atomically."""
+    raw_name = Path(str(name)).name.strip()
+    if not raw_name or raw_name.startswith("."):
+        raise ValueError("Use a valid non-hidden Python filename.")
 
-    if (
-        not name.endswith(".py")
-        or len(name) <= 3
-        or Path(name).name != name
-        or name.startswith(".")
-    ):
+    if not raw_name.endswith(".py"):
+        raw_name = f"{raw_name}.py"
+
+    if len(raw_name) <= 3:
         raise ValueError("Use a plain filename ending in .py")
 
     body = validate_python_source(source)
@@ -49,7 +50,7 @@ def write_python_script(
 
     target_dir = Path(output_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / name
+    target = target_dir / raw_name
 
     if target.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite: {target}")
