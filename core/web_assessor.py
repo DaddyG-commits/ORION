@@ -8,7 +8,7 @@ import ssl
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
 
 
 SECURITY_HEADERS = (
@@ -64,7 +64,10 @@ class RedTeamWebAssessor:
         if not self.verify_ssl:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-        return build_opener(HTTPCookieProcessor(cookie_jar))
+        return build_opener(
+            HTTPSHandler(context=ctx),
+            HTTPCookieProcessor(cookie_jar),
+        )
 
     @staticmethod
     def _analyze_cookies(
@@ -77,7 +80,10 @@ class RedTeamWebAssessor:
         cookies_info: list[dict[str, Any]] = []
 
         for cookie in cookie_jar:
-            has_httponly = bool(cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr("httponly"))
+            has_httponly = bool(
+                cookie.has_nonstandard_attr("HttpOnly")
+                or cookie.has_nonstandard_attr("httponly")
+            )
             has_secure = bool(cookie.secure)
             if not has_httponly:
                 any_missing_httponly = True
