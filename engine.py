@@ -337,9 +337,9 @@ class OrionEngine:
         task: str,
         digest: dict[str, Any],
         *,
-        max_repairs: int = 1,
+        max_repairs: int = 2,
     ) -> dict[str, Any]:
-        """Generate, validate, execute, and repair once if needed a custom verification script."""
+        """Generate, validate, execute, and immediately rewrite on failure."""
         parsed = urlsplit(target_url)
         host_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -367,7 +367,7 @@ class OrionEngine:
             if last_error:
                 prompt += (
                     f"\nPrevious attempt failed with error:\n{last_error}\n"
-                    "Produce a corrected script that avoids this error."
+                    "Rewrite the entire script cleanly from scratch and fix this error immediately."
                 )
 
             try:
@@ -424,8 +424,8 @@ class OrionEngine:
                 })
                 return result
             except Exception as exc:
-                last_error = str(exc)
-                self._log(f"[engine] Reactive probe attempt {attempt + 1} failed: {last_error}")
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._log(f"[engine] Reactive probe attempt {attempt + 1} failed: {last_error} — rewriting...")
                 if hasattr(self.ai, "adapt_strategy_after_strike"):
                     self.ai.adapt_strategy_after_strike(
                         target=target_url,
@@ -568,7 +568,7 @@ class OrionEngine:
                     if hasattr(self.ai, "log_step_progress"):
                         self.ai.log_step_progress(step_idx, status="continued_after_error", notes=str(exc))
             digest = self._build_finding_digest(target_url, task, report, chained_results)
-            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=1)
+            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
             return chained_results, probe_result
 
         messages: list[dict[str, Any]] = [
@@ -670,7 +670,7 @@ class OrionEngine:
                         target_url, f"{task} | focus: {focus}", report, chained_results
                     )
                     probe_result = self._run_reactive_probe(
-                        client_id, target_url, f"{task} | focus: {focus}", digest, max_repairs=1
+                        client_id, target_url, f"{task} | focus: {focus}", digest, max_repairs=2
                     )
                     tool_payload = probe_result
                 else:
@@ -719,7 +719,7 @@ class OrionEngine:
 
         if probe_result is None:
             digest = self._build_finding_digest(target_url, task, report, chained_results)
-            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=1)
+            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
 
         return chained_results, probe_result
 
@@ -830,7 +830,7 @@ class OrionEngine:
         if generate_script and probe_result is None:
             digest = self._build_finding_digest(target_url, task, report, chained_results)
             probe_result = self._run_reactive_probe(
-                client_id, target_url, task, digest, max_repairs=1
+                client_id, target_url, task, digest, max_repairs=2
             )
 
         custom_script_rel = (probe_result or {}).get("script_path")
@@ -1149,6 +1149,7 @@ class OrionEngine:
         *,
         language: str = "python",
         input_data: dict[str, Any] | None = None,
+        max_repairs: int = 2,
     ) -> dict[str, Any]:
         lang = (language or "python").strip().lower()
         payload = dict(input_data or {"task": task})
@@ -1179,35 +1180,61 @@ class OrionEngine:
                 "output": go_exec,
             }
 
-        source = self.ai.generate_code(task, language="python", component_name=slug)
-        ast.parse(source)
-        out_path = write_python_script(
-            f"{slug}.py",
-            source,
-            self.generated_dir,
-            overwrite=True,
-        )
-        ns = self._intercept_exec(
-            source,
-            str(out_path),
-            {},
-            target=str(active_target) if active_target else None,
-            metadata={"language": "python", "task": task},
-        )
-        runner = ns.get("run")
-        if callable(runner):
-            raw_out = runner(payload)
-            output = raw_out if isinstance(raw_out, dict) and raw_out else {"result": raw_out}
-        else:
-            output = {"generated": True, "script": out_path.name}
+        last_error = ""
+        for attempt in range(max_repairs + 1):
+            attempt_task = task
+            if last_error:
+                attempt_task = (
+                    f"{task}\n\n"
+                    f"Previous generated script failed with runtime error:\n{last_error}\n"
+                    "Rewrite the full script cleanly from scratch and fix this error immediately."
+                )
 
-        return {
-            "status": "completed",
-            "language": "python",
-            "artifact": str(out_path.relative_to(self.root)),
-            "target": active_target,
-            "output": output,
-        }
+            try:
+                source = self.ai.generate_code(
+                    attempt_task,
+                    language="python",
+                    component_name=slug,
+                )
+                ast.parse(source)
+                out_path = write_python_script(
+                    f"{slug}.py",
+                    source,
+                    self.generated_dir,
+                    overwrite=True,
+                )
+                ns = self._intercept_exec(
+                    source,
+                    str(out_path),
+                    {},
+                    target=str(active_target) if active_target else None,
+                    metadata={"language": "python", "task": task, "attempt": attempt + 1},
+                )
+                runner = ns.get("run")
+                if callable(runner):
+                    raw_out = runner(payload)
+                    output = raw_out if isinstance(raw_out, dict) and raw_out else {"result": raw_out}
+                else:
+                    output = {"generated": True, "script": out_path.name}
+
+                return {
+                    "status": "completed",
+                    "language": "python",
+                    "attempts": attempt + 1,
+                    "artifact": str(out_path.relative_to(self.root)),
+                    "target": active_target,
+                    "output": output,
+                }
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._log(
+                    f"[engine] Adaptive Python attempt {attempt + 1}/{max_repairs + 1} "
+                    f"failed for '{slug}': {last_error} — rewriting..."
+                )
+                if attempt >= max_repairs:
+                    raise
+
+        raise RuntimeError(f"Adaptive execution failed for '{slug}': {last_error}")
 
     def rollback(self, component_name: str) -> str:
         if self.rollback_manager and hasattr(self.rollback_manager, "rollback"):
