@@ -1,4 +1,3 @@
-
 import json
 import os
 import tempfile
@@ -10,7 +9,17 @@ from typing import Any
 class ModuleRegistry:
     """Persistent registry for ORION-generated and reviewed components."""
 
-    def __init__(self, path: Path) -> None:
+    ALLOWED_STATUSES = {
+        "generated",
+        "validated",
+        "tested",
+        "approved",
+        "integrated",
+        "rejected",
+        "rolled_back",
+    }
+
+    def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -71,37 +80,42 @@ class ModuleRegistry:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         data = self._read()
-        previous = data.get(name, {})
+        previous = data.get(name) or {}
+        prev_meta = previous.get("metadata") if isinstance(previous.get("metadata"), dict) else {}
+        merged_meta = {**prev_meta, **(metadata or {})}
 
         record = {
             "source": source,
             "approved": approved,
             "status": "approved" if approved else "generated",
-            "language": (metadata or {}).get("language", previous.get("language")),
+            "language": merged_meta.get("language", previous.get("language")),
             "version": int(previous.get("version", 0)) + 1,
             "created_at": previous.get(
                 "created_at",
                 datetime.now(timezone.utc).isoformat(),
             ),
             "updated_at": datetime.now(timezone.utc).isoformat(),
-            "metadata": metadata or {},
+            "metadata": merged_meta,
         }
 
         data[name] = record
         self._write(data)
 
-    def update_status(self, name: str, status: str) -> None:
-        allowed = {
-            "generated",
-            "validated",
-            "tested",
-            "approved",
-            "integrated",
-            "rejected",
-            "rolled_back",
-        }
+    def approve(self, name: str) -> None:
+        if self.get(name) is None:
+            return
+        self.update_status(name, "approved")
 
-        if status not in allowed:
+    def unregister(self, name: str) -> bool:
+        data = self._read()
+        if name not in data:
+            return False
+        del data[name]
+        self._write(data)
+        return True
+
+    def update_status(self, name: str, status: str) -> None:
+        if status not in self.ALLOWED_STATUSES:
             raise ValueError(f"Unsupported component status: {status}")
 
         data = self._read()
