@@ -39,23 +39,24 @@ def validate_go_source(source: str, *, timeout: float = 15.0) -> str:
 
 
 def write_go_source(
-    name: str,
+    name: str | Path,
     source: str,
-    output_dir: Path,
+    output_dir: str | Path,
     *,
-    overwrite: bool = False,
+    overwrite: bool = True,
     executable: bool = False,
     use_gofmt_output: bool = True,
     timeout: float = 15.0,
 ) -> Path:
     """Write formatted Go source atomically."""
+    raw_name = Path(str(name)).name.strip()
+    if not raw_name or raw_name.startswith("."):
+        raise ValueError("Use a valid non-hidden Go filename.")
 
-    if (
-        not name.endswith(".go")
-        or len(name) <= 3
-        or Path(name).name != name
-        or name.startswith(".")
-    ):
+    if not raw_name.endswith(".go"):
+        raw_name = f"{raw_name}.go"
+
+    if len(raw_name) <= 3:
         raise ValueError("Use a plain filename ending in .go")
 
     formatted = validate_go_source(source, timeout=timeout)
@@ -64,7 +65,7 @@ def write_go_source(
 
     target_dir = Path(output_dir).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / name
+    target = target_dir / raw_name
 
     if target.exists() and not overwrite:
         raise FileExistsError(f"Refusing to overwrite: {target}")
