@@ -11,7 +11,7 @@ import httpx
 from modules.behavioral_mimic import apply_behavioral_jitter, get_randomized_hints
 from modules.telegram_notifier import send_telegram_alert
 
-logger = logging.getLogger("BruteDog.SessionPool")
+logger = logging.getLogger("ORION.SessionPool")
 
 HIGH_VALUE_KEYWORDS = [
     "critical",
