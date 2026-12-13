@@ -442,7 +442,7 @@ class OllamaBrain:
             "continuous_mode": True,
         }
 
-        def _load_memory(self) -> dict[str, Any]:
+            def _load_memory(self) -> dict[str, Any]:
         base = self._default_memory()
         if os.path.exists(self.memory_path):
             try:
