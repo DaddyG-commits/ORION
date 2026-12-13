@@ -1,9 +1,10 @@
 import ast
+import inspect
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ai.brain import OllamaBrain
@@ -818,14 +819,122 @@ class OrionEngine:
             })
             raise
 
+    def _dispatch_campaign_step(
+        self,
+        step_obj: dict[str, Any],
+        active_target: str,
+        *,
+        client_id: str | None = None,
+    ) -> dict[str, Any]:
+        action_raw = str(step_obj.get("action") or "")
+        purpose_raw = str(step_obj.get("purpose") or "")
+        action_l = action_raw.lower()
+        target_url = self._normalize_target_url(active_target)
+
+        if client_id and self.authorize_client_domain(client_id, active_target):
+            return self.assess_target(
+                client_id=client_id,
+                target=active_target,
+                task=purpose_raw or action_raw,
+                chain_modules=True,
+                generate_script=False,
+                analyze=False,
+            )
+
+        candidates: list[str] = []
+        if any(k in action_l for k in ("recon", "subdomain", "surface", "endpoint", "discovery")):
+            candidates.append("stealth_ops")
+        if any(k in action_l for k in ("auth", "login", "session", "token", "cookie")):
+            candidates.extend(["session_hijacker", "live_login_verifier"])
+        if any(k in action_l for k in ("idor", "privilege", "authoriz", "rbac", "admin")):
+            candidates.append("privilege_escalator")
+
+        for mod_name in candidates:
+            if mod_name in self.CHAINABLE_ASSESSMENT_MODULES:
+                record = self.registry.get(mod_name)
+                if record and record.get("approved", False):
+                    return self.execute_module(
+                        mod_name,
+                        {
+                            "client_id": client_id,
+                            "target": target_url,
+                            "base_url": target_url,
+                            "step": step_obj,
+                        },
+                    )
+
+        return self.run_adaptive(
+            task=f"{action_raw}: {purpose_raw}".strip(": "),
+            language="python",
+            input_data={"target": target_url, "step": step_obj},
+        )
+
+    def run_campaign(
+        self,
+        task: str,
+        targets: list[str] | None = None,
+        *,
+        client_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_list = list(targets or [])
+        for t in target_list:
+            self._sync_ai_target(t, priority=True)
+
+        active = (
+            (self.ai.memory or {}).get("active_target")
+            if hasattr(self.ai, "memory")
+            else None
+        ) or (target_list[0] if target_list else "unspecified")
+
+        self._record_event({
+            "event": "campaign_started",
+            "client_id": client_id,
+            "target": active,
+            "task": task,
+        })
+
+        executor: Callable[[dict[str, Any], str], dict[str, Any]] = (
+            lambda step_obj, tgt: self._dispatch_campaign_step(
+                step_obj, tgt, client_id=client_id
+            )
+        )
+        campaign_res = self.ai.run_continuous_campaign(
+            task,
+            targets=target_list or ([active] if active != "unspecified" else None),
+            step_executor=executor,
+        )
+
+        plan_data = campaign_res.get("plan") or {}
+        for comp in plan_data.get("components_needed") or []:
+            if not isinstance(comp, dict):
+                continue
+            comp_name = str(comp.get("name") or "worker")
+            comp_lang = str(comp.get("language") or "python").lower()
+            comp_purpose = str(comp.get("purpose") or task)
+            if comp_lang in ("python", "go"):
+                try:
+                    self.run_adaptive(
+                        task=f"Build component '{comp_name}' for {active}: {comp_purpose}",
+                        language=comp_lang,
+                        input_data={"target": active, "component": comp},
+                    )
+                except Exception as exc:
+                    self._log(f"[engine] Component '{comp_name}' generation skipped/failed: {exc}")
+
+        self._record_event({
+            "event": "campaign_completed",
+            "client_id": client_id,
+            "target": active,
+            "steps_count": len(campaign_res.get("completed_steps") or []),
+        })
+        return campaign_res
+
     def discover_modules(self) -> list[str]:
         if hasattr(self.loader, "discover"):
             return list(self.loader.discover(self.modules_dir))
         return [p.stem for p in sorted(self.modules_dir.glob("*.py")) if not p.name.startswith("_")]
 
     def sync_modules(self, approve: bool = True) -> list[str]:
-        import inspect
-
         candidates = self.discover_modules()
         synced: list[str] = []
         reg_fn = self.registry.register
@@ -859,7 +968,7 @@ class OrionEngine:
 
             synced.append(mod_name)
         return synced
-        
+
     def execute_module(self, module_name: str, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(input_data or {})
         target = payload.get("target") or payload.get("base_url") or (self.ai.memory or {}).get("active_target")
