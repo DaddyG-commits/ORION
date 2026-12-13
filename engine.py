@@ -18,6 +18,11 @@ from core.registry import ModuleRegistry
 from core.web_assessor import RedTeamWebAssessor
 
 try:
+    from modules.transport import SecureTransport
+except ImportError:
+    SecureTransport = None  # type: ignore[assignment,misc]
+
+try:
     from core.rollback import RollbackManager
 except ImportError:
     RollbackManager = None  # type: ignore[assignment,misc]
@@ -145,6 +150,25 @@ class OrionEngine:
 
         return summary
 
+    @staticmethod
+    def _transport_prompt_hint(language: str = "python") -> str:
+        lang = (language or "python").strip().lower()
+        if lang == "go":
+            return (
+                "Read one JSON object from stdin, perform the check using Go standard-library "
+                "net/http, inspect status codes, redirect targets, and Set-Cookie/Cookie structures, "
+                "and write a single JSON object to stdout with no extra text."
+            )
+        return (
+            "If `SecureTransport` is available in globals/namespace (not None), instantiate "
+            "`SecureTransport(target)` and use its `.get(...)` / `.request(...)` methods (and "
+            "close it when finished); otherwise fall back to `urllib.request` / `httpx`. "
+            "Inspect actual HTTP status codes, redirect locations, Set-Cookie headers, and cookie "
+            "structure (e.g., encrypted iv/value/mac JSON vs. JWT) rather than assuming JWTs or "
+            "treating HTTP 200 HTML shells as authenticated access. "
+            "Expose `def run(input_data: dict) -> dict:` returning a non-empty JSON-serializable dict."
+        )
+
     def _intercept_exec(
         self,
         source: str,
@@ -165,6 +189,8 @@ class OrionEngine:
         namespace.setdefault("brain", self.ai)
         namespace.setdefault("engine_memory", getattr(self.ai, "memory", {}))
         namespace.setdefault("target", target)
+        if SecureTransport is not None:
+            namespace.setdefault("SecureTransport", SecureTransport)
 
         self._record_event({
             "event": "exec_intercepted",
@@ -399,9 +425,8 @@ class OrionEngine:
                 f"Task: {task}\n"
                 f"Findings digest: {json.dumps(digest, default=str)}\n"
                 "Create a self-contained Python module exposing `def run(input_data: dict) -> dict:` "
-                "that inspects HTTP headers, cookie flags, redirect chains, and actual response/auth behavior "
-                "(without assuming cookies are JWTs unless a 3-part dot-separated JWT is actually present) "
-                "and returns a non-empty JSON-serializable dict with concrete findings."
+                f"for target {target_url}. "
+                + self._transport_prompt_hint("python")
             )
             if last_error:
                 prompt += (
@@ -1255,11 +1280,18 @@ class OrionEngine:
         if hasattr(self.ai, "extract_and_store_targets"):
             self.ai.extract_and_store_targets(task)
         active_target = (self.ai.memory or {}).get("active_target")
+        if active_target and "target" not in payload:
+            payload["target"] = active_target
         self._log(f"[engine] Running adaptive {lang} component for target={active_target}...")
 
         slug = re.sub(r"[^a-zA-Z0-9_]+", "_", task.strip().lower()).strip("_")[:32] or "component"
         if lang == "go":
-            source = self.ai.generate_code(task, language="go", component_name=slug)
+            go_task = (
+                f"{task.strip()}\n"
+                f"Target: {active_target or 'unspecified'}\n"
+                + self._transport_prompt_hint("go")
+            )
+            source = self.ai.generate_code(go_task, language="go", component_name=slug)
             out_path = write_go_source(
                 f"{slug}.go",
                 source,
@@ -1281,11 +1313,14 @@ class OrionEngine:
 
         last_error = ""
         for attempt in range(max_repairs + 1):
-            attempt_task = task
+            attempt_task = (
+                f"{task.strip()}\n"
+                f"Target: {active_target or 'unspecified'}\n"
+                + self._transport_prompt_hint("python")
+            )
             if last_error:
-                attempt_task = (
-                    f"{task}\n\n"
-                    f"Previous generated script failed with runtime error:\n{last_error}\n"
+                attempt_task += (
+                    f"\n\nPrevious generated script failed with runtime error:\n{last_error}\n"
                     "Rewrite the full script cleanly from scratch and fix this error immediately."
                 )
 
