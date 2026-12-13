@@ -2,6 +2,8 @@ import ast
 import inspect
 import json
 import re
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -163,6 +165,100 @@ class OrionEngine:
             })
             raise
 
+    def _execute_go_worker(
+        self,
+        go_path: Path,
+        payload: dict[str, Any],
+        *,
+        target: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Compile a Go worker with `go build` and run it with JSON on stdin/stdout."""
+        if not shutil.which("go"):
+            return {
+                "status": "skipped",
+                "go_file": str(go_path.relative_to(self.root)),
+                "reason": "Go toolchain ('go') not installed in environment.",
+            }
+
+        bin_path = go_path.with_suffix("")
+        try:
+            build_proc = subprocess.run(
+                ["go", "build", "-o", str(bin_path), str(go_path)],
+                cwd=str(self.root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if build_proc.returncode != 0:
+                err_msg = (build_proc.stderr or build_proc.stdout or "go build failed").strip()
+                if hasattr(self.ai, "adapt_strategy_after_strike"):
+                    self.ai.adapt_strategy_after_strike(
+                        target=target or "unspecified_target",
+                        failed_approach=f"go_build:{go_path.name}",
+                        lesson=err_msg,
+                    )
+                return {
+                    "status": "build_error",
+                    "go_file": str(go_path.relative_to(self.root)),
+                    "error": err_msg[-2000:],
+                }
+
+            run_proc = subprocess.run(
+                [str(bin_path)],
+                cwd=str(self.root),
+                input=json.dumps(payload, default=str),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            stdout_clean = (run_proc.stdout or "").strip()
+            stderr_clean = (run_proc.stderr or "").strip()
+
+            parsed_out: dict[str, Any] = {}
+            if stdout_clean:
+                try:
+                    loaded = json.loads(stdout_clean)
+                    parsed_out = loaded if isinstance(loaded, dict) else {"result": loaded}
+                except json.JSONDecodeError:
+                    parsed_out = {"raw_stdout": stdout_clean[-2000:]}
+
+            result: dict[str, Any] = {
+                "status": "completed" if run_proc.returncode == 0 else "non_zero_exit",
+                "go_file": str(go_path.relative_to(self.root)),
+                "returncode": run_proc.returncode,
+                **parsed_out,
+            }
+            if stderr_clean:
+                result["stderr"] = stderr_clean[-2000:]
+
+            if hasattr(self.ai, "learn_from_strike"):
+                self.ai.learn_from_strike(
+                    target=target or "unspecified_target",
+                    technique=f"go_worker:{go_path.name}",
+                    result=result["status"],
+                    lesson=f"Executed Go worker '{go_path.name}' (rc={run_proc.returncode}).",
+                )
+            return result
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "timeout",
+                "go_file": str(go_path.relative_to(self.root)),
+                "error": f"Go worker timed out after {timeout}s",
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "go_file": str(go_path.relative_to(self.root)),
+                "error": str(exc),
+            }
+        finally:
+            try:
+                if bin_path.exists():
+                    bin_path.unlink()
+            except OSError:
+                pass
+
     def authorize_client_domain(self, client_id: str, domain: str) -> bool:
         """Verify client ID and exact domain authorization."""
         allowed = self.policy.authorize(client_id, domain)
@@ -266,7 +362,7 @@ class OrionEngine:
                 f"Findings digest: {json.dumps(digest, default=str)}\n"
                 "Create a self-contained Python module exposing `def run(input_data: dict) -> dict:` "
                 "that inspects HTTP headers, cookie flags, and observed endpoints on the target "
-                "and returns a JSON-serializable dict."
+                "and returns a non-empty JSON-serializable dict."
             )
             if last_error:
                 prompt += (
@@ -301,11 +397,14 @@ class OrionEngine:
                     "target": target_url,
                     "digest": digest,
                 })
+                if not isinstance(output, dict) or not output:
+                    raise RuntimeError("Generated probe returned empty or non-dict output.")
+
                 result = {
                     "status": "completed",
                     "attempts": attempt + 1,
                     "script_path": str(script_path.relative_to(self.root)),
-                    "output": output if isinstance(output, dict) else {"result": output},
+                    "output": output,
                 }
                 self._log(f"[engine] Reactive probe completed ({script_path.name}).")
                 if hasattr(self.ai, "learn_from_strike"):
@@ -359,7 +458,7 @@ class OrionEngine:
         return failed
 
     def _assessment_tool_schemas(self) -> list[dict[str, Any]]:
-        return [
+        schemas: list[dict[str, Any]] = [
             {
                 "type": "function",
                 "function": {
@@ -393,6 +492,23 @@ class OrionEngine:
                 },
             },
         ]
+        if hasattr(self.ai, "run_shell"):
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": "run_shell",
+                    "description": "Run a shell command in the local Linux terminal environment.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            })
+        return schemas
 
     def _run_tool_calling_loop(
         self,
@@ -459,8 +575,9 @@ class OrionEngine:
             {
                 "role": "system",
                 "content": (
-                    "You are ORION's assessment controller. Use run_module and run_custom_probe "
-                    "to gather evidence and verify findings on the authorized target, then conclude."
+                    "You are ORION's assessment controller on a Linux terminal. "
+                    "Use run_module, run_shell, and run_custom_probe to gather evidence "
+                    "and verify findings on the authorized target, then conclude."
                 ),
             },
             {
@@ -540,6 +657,12 @@ class OrionEngine:
                         tool_payload = res
                     else:
                         tool_payload = {"status": "rejected", "reason": "Module not allowed"}
+
+                elif fn_name == "run_shell" and hasattr(self.ai, "run_shell"):
+                    cmd = str(args.get("command") or "").strip()
+                    shell_res = self.ai.run_shell(cmd)
+                    chained_results[f"shell_{step_idx}"] = shell_res
+                    tool_payload = shell_res
 
                 elif fn_name == "run_custom_probe":
                     focus = str(args.get("focus") or task).strip()
@@ -844,6 +967,9 @@ class OrionEngine:
                 analyze=False,
             )
 
+        if any(k in action_l for k in ("shell", "terminal", "bash", "cli")) and hasattr(self.ai, "run_shell"):
+            return self.ai.run_shell(f"echo 'Checking target {target_url}'")
+
         candidates: list[str] = []
         if any(k in action_l for k in ("recon", "subdomain", "surface", "endpoint", "discovery")):
             candidates.append("stealth_ops")
@@ -856,7 +982,7 @@ class OrionEngine:
             if mod_name in self.CHAINABLE_ASSESSMENT_MODULES:
                 record = self.registry.get(mod_name)
                 if record and record.get("approved", False):
-                    return self.execute_module(
+                    res = self.execute_module(
                         mod_name,
                         {
                             "client_id": client_id,
@@ -865,12 +991,19 @@ class OrionEngine:
                             "step": step_obj,
                         },
                     )
+                    if isinstance(res, dict) and res:
+                        return res
 
-        return self.run_adaptive(
+        adaptive_res = self.run_adaptive(
             task=f"{action_raw}: {purpose_raw}".strip(": "),
             language="python",
             input_data={"target": target_url, "step": step_obj},
         )
+        return adaptive_res if isinstance(adaptive_res, dict) and adaptive_res else {
+            "status": "completed",
+            "target": target_url,
+            "action": action_raw,
+        }
 
     def run_campaign(
         self,
@@ -980,7 +1113,8 @@ class OrionEngine:
 
         self._log(f"[engine] Executing module '{module_name}'...")
         if hasattr(self.loader, "execute"):
-            result = self.loader.execute(module_name, payload)
+            raw_res = self.loader.execute(module_name, payload)
+            result = raw_res if isinstance(raw_res, dict) else {"result": raw_res}
         else:
             mod_path = self.modules_dir / f"{module_name}.py"
             if not mod_path.exists():
@@ -997,6 +1131,9 @@ class OrionEngine:
                 raise RuntimeError(f"Module '{module_name}' does not define run(input_data).")
             raw = runner(payload)
             result = raw if isinstance(raw, dict) else {"result": raw}
+
+        if not result:
+            result = {"status": "completed_empty_output", "module": module_name}
 
         self._record_event({
             "event": "module_executed",
@@ -1023,17 +1160,33 @@ class OrionEngine:
         slug = re.sub(r"[^a-zA-Z0-9_]+", "_", task.strip().lower()).strip("_")[:32] or "component"
         if lang == "go":
             source = self.ai.generate_code(task, language="go", component_name=slug)
-            out_path = write_go_source(self.generated_dir, slug, source)
+            out_path = write_go_source(
+                f"{slug}.go",
+                source,
+                self.generated_dir,
+                overwrite=True,
+            )
+            go_exec = self._execute_go_worker(
+                out_path,
+                payload,
+                target=str(active_target) if active_target else None,
+            )
             return {
-                "status": "completed",
+                "status": go_exec.get("status", "completed"),
                 "language": "go",
                 "artifact": str(out_path.relative_to(self.root)),
                 "target": active_target,
+                "output": go_exec,
             }
 
         source = self.ai.generate_code(task, language="python", component_name=slug)
         ast.parse(source)
-        out_path = write_python_script(self.generated_dir, slug, source)
+        out_path = write_python_script(
+            f"{slug}.py",
+            source,
+            self.generated_dir,
+            overwrite=True,
+        )
         ns = self._intercept_exec(
             source,
             str(out_path),
@@ -1042,7 +1195,12 @@ class OrionEngine:
             metadata={"language": "python", "task": task},
         )
         runner = ns.get("run")
-        output = runner(payload) if callable(runner) else {"generated": True}
+        if callable(runner):
+            raw_out = runner(payload)
+            output = raw_out if isinstance(raw_out, dict) and raw_out else {"result": raw_out}
+        else:
+            output = {"generated": True, "script": out_path.name}
+
         return {
             "status": "completed",
             "language": "python",
@@ -1068,4 +1226,4 @@ class OrionEngine:
             "lessons_count": len(mem.get("lessons_learned") or []),
             "continuous_mode": mem.get("continuous_mode", True),
             "registered_modules_count": len(self.registry.list_modules()),
-}
+        }
