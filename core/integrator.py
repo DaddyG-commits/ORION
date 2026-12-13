@@ -14,6 +14,8 @@ from core.registry import ModuleRegistry
 class ModuleIntegrator:
     """Integrates validated source artifacts into ORION's module directory."""
 
+    _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
     def __init__(self, root: Path | str, registry: ModuleRegistry) -> None:
         self.root = Path(root).resolve()
         self.generated_dir = (self.root / "generated").resolve()
@@ -24,6 +26,19 @@ class ModuleIntegrator:
         self.modules_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def _normalize_component_name(cls, name: str, suffix: str) -> str:
+        if not isinstance(name, str):
+            raise ValueError("Invalid component name.")
+        cleaned = name.strip()
+        if "\n" in cleaned or "\r" in cleaned or len(cleaned) > 128:
+            raise ValueError("Component name must be a valid identifier.")
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+        if not cls._NAME_RE.fullmatch(cleaned):
+            raise ValueError("Invalid component name.")
+        return cleaned
+
     def integrate(
         self,
         artifact: Path | str,
@@ -31,9 +46,6 @@ class ModuleIntegrator:
         language: str,
         metadata: dict[str, Any] | None = None,
     ) -> Path:
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            raise ValueError("Invalid component name.")
-
         if not isinstance(language, str):
             raise ValueError("Unsupported component language.")
 
@@ -41,8 +53,13 @@ class ModuleIntegrator:
         if lang not in {"python", "go"}:
             raise ValueError("Unsupported component language.")
 
-        source_path = Path(artifact).resolve()
         expected_suffix = ".py" if lang == "python" else ".go"
+        clean_name = self._normalize_component_name(name, expected_suffix)
+
+        if isinstance(artifact, str) and ("\n" in artifact or "\r" in artifact):
+            raise ValueError("Artifact must be a file path, not source code.")
+
+        source_path = Path(artifact).resolve()
 
         if source_path.suffix != expected_suffix:
             raise ValueError("Artifact extension does not match its language.")
@@ -53,16 +70,16 @@ class ModuleIntegrator:
         if source_path.parent != self.generated_dir:
             raise ValueError(f"Artifact must be inside {self.generated_dir}.")
 
-        destination = self.modules_dir / source_path.name
+        destination = self.modules_dir / f"{clean_name}{expected_suffix}"
         backup_rel: str | None = None
 
         if destination.exists():
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-            backup = self.backup_dir / f"{stamp}-{source_path.name}"
+            backup = self.backup_dir / f"{stamp}-{destination.name}"
             shutil.copy2(destination, backup)
             backup_rel = str(backup.relative_to(self.root))
 
-        temp_name = f".{source_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        temp_name = f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         temporary = self.modules_dir / temp_name
 
         try:
@@ -84,11 +101,12 @@ class ModuleIntegrator:
             merged_metadata["previous_backup"] = backup_rel
 
         self.registry.register(
-            name,
+            clean_name,
             str(destination.relative_to(self.root)),
             approved=True,
             metadata=merged_metadata,
         )
 
-        self.registry.update_status(name, "integrated")
+        if hasattr(self.registry, "update_status"):
+            self.registry.update_status(clean_name, "integrated")
         return destination
