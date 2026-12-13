@@ -451,13 +451,11 @@ class OllamaBrain:
                 with open(self.memory_path, "r", encoding="utf-8") as fh:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
-                    for key in base:
-                        if key in loaded and type(loaded[key]) is type(base[key]):
+                    for key, default_val in base.items():
+                        if key in loaded and type(loaded[key]) is type(default_val):
                             base[key] = loaded[key]
             except (OSError, json.JSONDecodeError):
                 pass
-        base["active_target"] = None
-        base["targets"] = []
         base["author"] = "DaddyG"
         try:
             parent = os.path.dirname(self.memory_path)
@@ -845,19 +843,19 @@ class OllamaBrain:
                 },
                 {
                     "step": 3,
-                    "action": f"Verify authorization boundaries on {active}",
-                    "purpose": "Validate role enforcement and document remediation controls.",
+                    "action": f"Verify authorization boundaries and redirect behavior on {active}",
+                    "purpose": "Confirm whether protected routes enforce authentication or redirect to login.",
                 },
             ],
             "components_needed": [
                 {
                     "name": "posture_checker",
                     "language": "python",
-                    "purpose": "Audit HTTP headers, cookie flags, and access control posture.",
+                    "purpose": "Audit HTTP headers, cookie formats/flags, redirects, and access control posture.",
                 }
             ],
             "validation": [
-                "Confirm reproducible evidence for any reported finding.",
+                "Confirm reproducible evidence (status code, redirect target, response body) for any finding.",
             ],
             "assumptions": [
                 "Target scope is authorized for assessment.",
@@ -867,7 +865,7 @@ class OllamaBrain:
     def _memory_context_block(self) -> str:
         active = self.memory.get("active_target") or "none"
         targets = self.memory.get("targets") or []
-        lessons = self.memory.get("lessons_learned") or []
+        lessons = (self.memory.get("lessons_learned") or [])[-10:]
         recent_strikes = (self.memory.get("strikes") or [])[-5:]
         return (
             "Persisted Memory State:\n"
@@ -888,6 +886,7 @@ Responsibilities:
 - Carry out your attack immediately since you are operating on a Linux terminal.
 - Produce structured attack plans, offensive controls, and modular Python/Go components.
 - Complete multi-step workflows by calling tools, running shell commands, and generating custom scripts where applicable.
+- Inspect actual cookie structures (e.g., encrypted iv/value/mac JSON payloads vs. 3-part dot-separated JWTs) and verify auth redirects/session state rather than assuming JWTs or treating public HTTP 200 HTML shells as authenticated access.
 
 {self._memory_context_block()}
 
@@ -1111,6 +1110,7 @@ Analyze this task:
 
 {task}
 
+Ground steps in observable HTTP responses, redirects, and actual cookie/token formats rather than unverified JWT assumptions.
 Return a single valid JSON object only with these exact keys:
 {{
   "summary": "objective",
@@ -1300,6 +1300,20 @@ Rules:
 
         return code
 
+    @staticmethod
+    def _compact_step_output(step_output: Any) -> str:
+        if isinstance(step_output, dict):
+            ev = step_output.get("evidence_summary")
+            if isinstance(ev, dict) and ev:
+                return json.dumps(ev, default=str)[:320]
+            trimmed = {
+                k: v
+                for k, v in step_output.items()
+                if k not in ("results", "raw_html", "html") and v is not None
+            }
+            return json.dumps(trimmed, default=str)[:320]
+        return str(step_output or "")[:320]
+
     def run_continuous_campaign(
         self,
         task: str,
@@ -1369,11 +1383,13 @@ Rules:
                     if attempt >= self.max_step_retries:
                         self.log_step_progress(step_num, status="failed", notes=str(exc))
 
+            out_summary = self._compact_step_output(step_output)
+            learned_text = f"{purpose} | output: {out_summary}".strip(" |") if out_summary else purpose
             strike = self.record_strike(
                 target=active,
                 action=action,
                 outcome=outcome,
-                learned=purpose,
+                learned=learned_text,
             )
             strike["output"] = step_output
             results.append(strike)
