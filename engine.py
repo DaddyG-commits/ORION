@@ -32,6 +32,9 @@ class OrionEngine:
     CHAINABLE_ASSESSMENT_MODULES = [
         "stealth_ops",
         "dom_sink_inspector",
+        "websocket_hijacker",
+        "keyharvester",
+        "session_pool",
         "session_hijacker",
         "api_fuzzer",
         "replayer",
