@@ -38,7 +38,7 @@ BROWSER_HINTS = [
 
 
 def _compute_jitter_delay(base_mean=0.08, min_delay=0.02, max_delay=0.25) -> float:
-    if os.environ.get("BRUTEDOG_NO_JITTER", "").strip().lower() in ("1", "true", "yes"):
+    if os.environ.get("ORION_NO_JITTER", "").strip().lower() in ("1", "true", "yes"):
         return 0.0
     mean = max(0.01, float(base_mean))
     low = max(0.0, float(min_delay))
