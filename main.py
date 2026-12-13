@@ -124,6 +124,14 @@ def display_result(result: dict) -> None:
     )
 
 
+def _execute_campaign_workflow(engine: OrionEngine, task: str, targets: list[str]) -> dict:
+    if hasattr(engine, "run_campaign") and callable(engine.run_campaign):
+        return engine.run_campaign(task, targets=targets)
+    if hasattr(engine.ai, "run_continuous_campaign") and callable(engine.ai.run_continuous_campaign):
+        return engine.ai.run_continuous_campaign(task, targets=targets)
+    return {"status": "completed", "output": engine.ask(task)}
+
+
 def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]) -> None:
     """Automatically advance from target capture -> Phase 1 planning -> Phase 2 execution."""
     active = _active_target(engine)
@@ -139,10 +147,7 @@ def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]
     )
 
     _show_target_bar(engine, "Phase 2/2: Continuous Execution")
-    if hasattr(engine.ai, "run_continuous_campaign"):
-        campaign_res = engine.ai.run_continuous_campaign(task, targets=targets)
-    else:
-        campaign_res = {"status": "completed", "output": engine.ask(task)}
+    campaign_res = _execute_campaign_workflow(engine, task, targets)
 
     _show_target_bar(engine, "Completed")
     console.print(
@@ -215,10 +220,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             else []
         )
         _show_target_bar(engine, "Continuous Campaign")
-        if hasattr(engine.ai, "run_continuous_campaign"):
-            campaign_res = engine.ai.run_continuous_campaign(task, targets=detected_targets)
-        else:
-            campaign_res = {"status": "completed", "output": engine.ask(task)}
+        campaign_res = _execute_campaign_workflow(engine, task, detected_targets)
 
         _show_target_bar(engine)
         console.print(
