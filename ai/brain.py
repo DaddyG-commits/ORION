@@ -1,7 +1,9 @@
 import ast
+import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 from typing import Any, Callable
 
@@ -1174,6 +1176,35 @@ Rules:
 
         return self._fallback_plan(task, reason=last_err)
 
+    @staticmethod
+    def _find_missing_python_imports(code: str) -> list[str]:
+        """Return top-level module names imported by Python code that are not importable."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return []
+
+        imported_roots: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0].strip()
+                    if root and root not in imported_roots:
+                        imported_roots.append(root)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0].strip()
+                if root and root not in imported_roots:
+                    imported_roots.append(root)
+
+        missing: list[str] = []
+        for mod_name in imported_roots:
+            try:
+                if importlib.util.find_spec(mod_name) is None:
+                    missing.append(mod_name)
+            except Exception:
+                missing.append(mod_name)
+        return missing
+
     def generate_code(
         self,
         task: str,
@@ -1186,10 +1217,17 @@ Rules:
         lang = (language or "python").strip().lower()
         budget = max_tokens if max_tokens is not None else self.code_max_tokens
 
+        stdlib_rule = (
+            "- Prefer Python standard library modules (json, base64, re, urllib.request, urllib.parse, ssl, http.cookiejar) and installed packages; never import unavailable modules like 'jwt'.\n"
+            if lang == "python"
+            else "- Use Go standard-library packages only.\n"
+        )
+
         base_prompt = (
             f"Write a concise, self-contained, syntactically valid {lang} component named '{component_name}' "
             f"for this task:\n\n{task.strip()}\n\n"
             "Requirements:\n"
+            f"{stdlib_rule}"
             "- Keep code concise and complete so it never truncates.\n"
             "- Close all strings, brackets, and blocks.\n"
             "- Output raw code only with no markdown backticks or commentary."
@@ -1197,12 +1235,13 @@ Rules:
 
         last_err = ""
         code = ""
-        for attempt in range(1, 3):
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
             prompt = base_prompt
             if last_err:
                 prompt += (
-                    f"\n\nPrevious attempt had a syntax/parsing issue: {last_err}\n"
-                    "Return a complete, valid script without markdown fences."
+                    f"\n\nPrevious attempt failed with: {last_err}\n"
+                    "Rewrite the entire script cleanly from scratch and fix the issue immediately."
                 )
 
             raw_reply = self._chat(
@@ -1218,20 +1257,46 @@ Rules:
             code = self._extract_code_block(raw_reply, language=lang)
             if not code:
                 last_err = "Empty code output after stripping fences."
+                self._log(f"[orion codegen] Attempt {attempt}/{max_attempts}: {last_err}")
                 continue
 
             if lang == "python":
                 try:
                     ast.parse(code)
-                    return code
                 except SyntaxError as exc:
-                    last_err = str(exc)
-                    self._log(f"[orion codegen] Attempt {attempt}/2 syntax error: {last_err}")
-            else:
+                    last_err = f"SyntaxError: {exc}"
+                    self._log(f"[orion codegen] Attempt {attempt}/{max_attempts} syntax error: {last_err}")
+                    continue
+
+                missing_mods = self._find_missing_python_imports(code)
+                if missing_mods:
+                    last_err = f"Missing Python module(s): {', '.join(missing_mods)}. Rewrite using standard library or available modules."
+                    self._log(f"[orion codegen] Attempt {attempt}/{max_attempts} import check: {last_err}")
+                    continue
+
                 return code
 
+            if lang == "go":
+                gofmt_bin = shutil.which("gofmt")
+                if gofmt_bin:
+                    proc = subprocess.run(
+                        [gofmt_bin],
+                        input=code,
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        last_err = f"gofmt error: {(proc.stderr or proc.stdout).strip()}"
+                        self._log(f"[orion codegen] Attempt {attempt}/{max_attempts} gofmt error: {last_err}")
+                        continue
+                return code
+
+            return code
+
         if lang == "python" and last_err:
-            raise SyntaxError(f"Failed to generate valid Python after 2 attempts: {last_err}")
+            raise SyntaxError(f"Failed to generate valid Python after {max_attempts} attempts: {last_err}")
 
         return code
 
