@@ -107,6 +107,44 @@ class OrionEngine:
         if hasattr(self.ai, "extract_and_store_targets"):
             self.ai.extract_and_store_targets(target)
 
+    @staticmethod
+    def _summarize_evidence(payload: Any) -> dict[str, Any]:
+        """Extract compact, concrete facts from module or probe outputs for subsequent steps."""
+        if not isinstance(payload, dict):
+            return {"raw_type": type(payload).__name__}
+
+        summary: dict[str, Any] = {}
+        for key in ("status", "status_code", "csrf_token", "error", "artifact", "script_path"):
+            if payload.get(key) is not None:
+                summary[key] = payload.get(key)
+
+        sess = payload.get("session")
+        if isinstance(sess, dict) and isinstance(sess.get("cookies"), dict):
+            cookie_names = list(sess["cookies"].keys())
+            summary["cookie_names"] = cookie_names
+            summary["cookie_formats"] = [
+                "encrypted_json_iv_mac"
+                if any(tok in str(sess["cookies"].get(name, "")) for tok in ("eyJpdiI", "%7B%22iv%22", '"iv"'))
+                else "opaque_or_jwt"
+                for name in cookie_names[:8]
+            ]
+
+        rows = payload.get("results")
+        if isinstance(rows, list):
+            interesting = [
+                {"path": r.get("path"), "status": r.get("status")}
+                for r in rows[:20]
+                if isinstance(r, dict) and r.get("status") in (200, 201, 204, 301, 302, 401, 403, 500)
+            ]
+            if interesting:
+                summary["interesting_paths"] = interesting
+
+        out = payload.get("output")
+        if isinstance(out, dict) and out:
+            summary["output_preview"] = json.dumps(out, default=str)[:800]
+
+        return summary
+
     def _intercept_exec(
         self,
         source: str,
@@ -361,8 +399,9 @@ class OrionEngine:
                 f"Task: {task}\n"
                 f"Findings digest: {json.dumps(digest, default=str)}\n"
                 "Create a self-contained Python module exposing `def run(input_data: dict) -> dict:` "
-                "that inspects HTTP headers, cookie flags, and observed endpoints on the target "
-                "and returns a non-empty JSON-serializable dict."
+                "that inspects HTTP headers, cookie flags, redirect chains, and actual response/auth behavior "
+                "(without assuming cookies are JWTs unless a 3-part dot-separated JWT is actually present) "
+                "and returns a non-empty JSON-serializable dict with concrete findings."
             )
             if last_error:
                 prompt += (
@@ -412,7 +451,7 @@ class OrionEngine:
                         target=target_url,
                         technique="reactive_probe",
                         result="completed",
-                        lesson=f"Probe {script_path.name} completed on attempt {attempt + 1}.",
+                        lesson=f"Probe {script_path.name} completed: {json.dumps(self._summarize_evidence(result), default=str)[:400]}",
                     )
                 if hasattr(self.ai, "log_step_progress"):
                     self.ai.log_step_progress(1, status="completed_reactive_probe", notes=script_path.name)
@@ -544,15 +583,16 @@ class OrionEngine:
                         },
                     )
                     chained_results[mod_name] = mod_res
+                    ev_summary = json.dumps(self._summarize_evidence(mod_res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
                             target=target_url,
                             technique=mod_name,
                             result="completed",
-                            lesson=f"Executed module '{mod_name}' successfully.",
+                            lesson=f"Module '{mod_name}' output: {ev_summary}",
                         )
                     if hasattr(self.ai, "log_step_progress"):
-                        self.ai.log_step_progress(step_idx, status="completed", notes=mod_name)
+                        self.ai.log_step_progress(step_idx, status="completed", notes=f"{mod_name}: {ev_summary[:140]}")
                 except Exception as exc:
                     chained_results[mod_name] = {
                         "status": "error",
@@ -576,8 +616,9 @@ class OrionEngine:
                 "role": "system",
                 "content": (
                     "You are ORION's assessment controller on a Linux terminal. "
-                    "Use run_module, run_shell, and run_custom_probe to gather evidence "
-                    "and verify findings on the authorized target, then conclude."
+                    "Use run_module, run_shell, and run_custom_probe to gather concrete evidence "
+                    "and verify findings on the authorized target, then conclude. "
+                    "Do not assume session cookies are JWTs unless a 3-part dot-separated token is present."
                 ),
             },
             {
@@ -638,12 +679,13 @@ class OrionEngine:
                                     "evidence": report,
                                 },
                             )
+                            ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                             if hasattr(self.ai, "learn_from_strike"):
                                 self.ai.learn_from_strike(
                                     target=target_url,
                                     technique=mod_name,
                                     result="completed",
-                                    lesson=f"Tool-invoked module '{mod_name}' succeeded.",
+                                    lesson=f"Module '{mod_name}' output: {ev_summary}",
                                 )
                         except Exception as exc:
                             res = {"status": "error", "module": mod_name, "error": str(exc)}
@@ -687,7 +729,7 @@ class OrionEngine:
             self._log(f"[engine] Running fallback modules on {target_url}: {fallback_chain}")
             for fallback_idx, mod_name in enumerate(fallback_chain, start=1):
                 try:
-                    chained_results[mod_name] = self.execute_module(
+                    res = self.execute_module(
                         mod_name,
                         {
                             "client_id": client_id,
@@ -697,12 +739,14 @@ class OrionEngine:
                             "evidence": report,
                         },
                     )
+                    chained_results[mod_name] = res
+                    ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
                             target=target_url,
                             technique=mod_name,
                             result="completed_fallback",
-                            lesson=f"Fallback execution of '{mod_name}' completed.",
+                            lesson=f"Fallback '{mod_name}' output: {ev_summary}",
                         )
                 except Exception as exc:
                     chained_results[mod_name] = {
@@ -737,15 +781,15 @@ class OrionEngine:
         context = {
             "client_id": client_id,
             "digest": digest,
-            "chained_statuses": {
-                k: (v.get("status") if isinstance(v, dict) else "done")
+            "chained_summaries": {
+                k: self._summarize_evidence(v)
                 for k, v in chained_results.items()
             },
             "reactive_probe": {
                 "status": (probe_result or {}).get("status"),
                 "script_path": (probe_result or {}).get("script_path"),
                 "attempts": (probe_result or {}).get("attempts"),
-                "output_keys": list(((probe_result or {}).get("output") or {}).keys()),
+                "output": (probe_result or {}).get("output"),
             },
         }
 
@@ -945,6 +989,23 @@ class OrionEngine:
             })
             raise
 
+    def _recent_evidence_context(self) -> dict[str, Any]:
+        mem = getattr(self.ai, "memory", {}) or {}
+        lessons = list(mem.get("lessons_learned") or [])[-8:]
+        strikes = list(mem.get("strikes") or [])[-6:]
+        return {
+            "recent_lessons": lessons,
+            "recent_strikes": [
+                {
+                    "action": s.get("action"),
+                    "outcome": s.get("outcome"),
+                    "learned": s.get("learned"),
+                }
+                for s in strikes
+                if isinstance(s, dict)
+            ],
+        }
+
     def _dispatch_campaign_step(
         self,
         step_obj: dict[str, Any],
@@ -989,17 +1050,34 @@ class OrionEngine:
                             "target": target_url,
                             "base_url": target_url,
                             "step": step_obj,
+                            "prior_evidence": self._recent_evidence_context(),
                         },
                     )
                     if isinstance(res, dict) and res:
-                        return res
+                        return {
+                            **res,
+                            "evidence_summary": self._summarize_evidence(res),
+                        }
 
         adaptive_res = self.run_adaptive(
-            task=f"{action_raw}: {purpose_raw}".strip(": "),
+            task=(
+                f"{action_raw}: {purpose_raw}".strip(": ")
+                + "\nUse actual HTTP responses, redirect locations, and cookie structure "
+                "(do not assume cookies are JWTs unless a 3-part dot-separated JWT is present)."
+            ),
             language="python",
-            input_data={"target": target_url, "step": step_obj},
+            input_data={
+                "target": target_url,
+                "step": step_obj,
+                "prior_evidence": self._recent_evidence_context(),
+            },
         )
-        return adaptive_res if isinstance(adaptive_res, dict) and adaptive_res else {
+        if isinstance(adaptive_res, dict) and adaptive_res:
+            return {
+                **adaptive_res,
+                "evidence_summary": self._summarize_evidence(adaptive_res),
+            }
+        return {
             "status": "completed",
             "target": target_url,
             "action": action_raw,
@@ -1040,7 +1118,13 @@ class OrionEngine:
             step_executor=executor,
         )
 
+        # Attach concrete summaries to each completed step so callers/UI can inspect real outputs.
+        for step_entry in campaign_res.get("completed_steps") or []:
+            if isinstance(step_entry, dict) and "output" in step_entry:
+                step_entry["evidence_summary"] = self._summarize_evidence(step_entry.get("output"))
+
         plan_data = campaign_res.get("plan") or {}
+        generated_components: list[dict[str, Any]] = []
         for comp in plan_data.get("components_needed") or []:
             if not isinstance(comp, dict):
                 continue
@@ -1049,19 +1133,34 @@ class OrionEngine:
             comp_purpose = str(comp.get("purpose") or task)
             if comp_lang in ("python", "go"):
                 try:
-                    self.run_adaptive(
+                    comp_out = self.run_adaptive(
                         task=f"Build component '{comp_name}' for {active}: {comp_purpose}",
                         language=comp_lang,
-                        input_data={"target": active, "component": comp},
+                        input_data={
+                            "target": active,
+                            "component": comp,
+                            "prior_evidence": self._recent_evidence_context(),
+                        },
                     )
+                    generated_components.append({
+                        "name": comp_name,
+                        "language": comp_lang,
+                        "artifact": comp_out.get("artifact"),
+                        "status": comp_out.get("status"),
+                        "evidence_summary": self._summarize_evidence(comp_out),
+                    })
                 except Exception as exc:
                     self._log(f"[engine] Component '{comp_name}' generation skipped/failed: {exc}")
+
+        if generated_components:
+            campaign_res["generated_components"] = generated_components
 
         self._record_event({
             "event": "campaign_completed",
             "client_id": client_id,
             "target": active,
             "steps_count": len(campaign_res.get("completed_steps") or []),
+            "generated_components_count": len(generated_components),
         })
         return campaign_res
 
