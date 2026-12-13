@@ -34,6 +34,13 @@ def _build_digest(
     }
 
 
+def _rel_or_str(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except ValueError:
+        return str(path.resolve())
+
+
 def run_reactive_probe_with_repair(
     engine: Any,
     client_id: str,
@@ -45,10 +52,12 @@ def run_reactive_probe_with_repair(
     max_repairs: int = 1,
 ) -> dict[str, Any]:
     """Generates, AST-validates, executes, and repairs once if needed a custom probe."""
-    checks_dir = Path(engine.root) / "reports" / "custom_checks"
+    root_path = Path(engine.root)
+    checks_dir = root_path / "reports" / "custom_checks"
     checks_dir.mkdir(parents=True, exist_ok=True)
+
     parsed = urlsplit(target_url)
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.netloc or target_url).strip("._") or "target"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     script_path = checks_dir / f"probe_{slug}_{stamp}.py"
 
@@ -64,7 +73,7 @@ def run_reactive_probe_with_repair(
             "Write a Python module with `def run(input_data: dict) -> dict:` using "
             "standard library (`urllib.request`, `ssl`, `json`) or `httpx` to check "
             "response headers, cookie flags, and status codes on the observed paths.\n"
-            "Never hardcode secrets; return a JSON-serializable dict."
+            "Never hardcode secrets; return a non-empty JSON-serializable dict."
         )
         if error_feedback:
             prompt += f"\nPrevious attempt failed with:\n{error_feedback}\nFix the bug."
@@ -75,26 +84,41 @@ def run_reactive_probe_with_repair(
                 language="python",
                 component_name=script_path.stem,
             )
+            if not isinstance(code, str) or not code.strip():
+                raise RuntimeError("Generated probe source is empty.")
+
             ast.parse(code)
             script_path.write_text(code, encoding="utf-8")
 
             ns: dict[str, Any] = {}
-            exec(compile(code, str(script_path), "exec"), ns)
+            if hasattr(engine, "_intercept_exec"):
+                engine._intercept_exec(
+                    code,
+                    str(script_path),
+                    ns,
+                    client_id=client_id,
+                    target=target_url,
+                    metadata={"attempt": attempt + 1, "role": "reactive_probe"},
+                )
+            else:
+                exec(compile(code, str(script_path), "exec"), ns)
+
             runner = ns.get("run")
             if not callable(runner):
                 raise RuntimeError("Missing callable run(input_data) function.")
 
             output = runner({"target": target_url, "client_id": client_id, "digest": digest})
-            safe_output = json.loads(
-                json.dumps(
-                    output if isinstance(output, dict) else {"result": output},
-                    default=str,
-                )
-            )
+            if not isinstance(output, dict) or not output:
+                raise RuntimeError("Probe run() returned empty or non-dict output.")
+
+            safe_output = json.loads(json.dumps(output, default=str))
+            if not isinstance(safe_output, dict) or not safe_output:
+                raise RuntimeError("Serialized probe output is empty.")
+
             return {
                 "status": "completed",
                 "attempts": attempt + 1,
-                "script_path": str(script_path.relative_to(engine.root)),
+                "script_path": _rel_or_str(script_path, root_path),
                 "output": safe_output,
             }
         except Exception as exc:
@@ -103,6 +127,6 @@ def run_reactive_probe_with_repair(
     return {
         "status": "failed",
         "attempts": max_repairs + 1,
-        "script_path": str(script_path.relative_to(engine.root)) if script_path.exists() else None,
+        "script_path": _rel_or_str(script_path, root_path) if script_path.exists() else None,
         "error": error_feedback,
     }
