@@ -72,7 +72,7 @@ def show_header(engine: OrionEngine) -> None:
     for line, color in zip(BANNER.strip("\n").splitlines(), BANNER_COLORS):
         banner.append(line + "\n", style=f"bold {color}")
     console.print(banner)
-    console.print("  [dim]Scripted and developed by[/dim] [bold #a3e635]DaddyG[/bold #a3e635]\n")
+    console.print("  [dim]Engineered by [/dim] [bold #a3e635]DaddyG[/bold #a3e635]\n")
 
     active_target = _active_target(engine)
     console.print(
