@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,12 +12,14 @@ class BottleneckDetector:
         error: str,
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        message = error.strip() or "Unspecified execution failure."
-
+        message = (error or "").strip() or "Unspecified execution failure."
         lower = message.lower()
 
         if "timeout" in lower or "timed out" in lower:
             category = "timeout"
+            impact = "high"
+        elif "file name too long" in lower or "enametoolong" in lower:
+            category = "path_argument"
             impact = "high"
         elif "not found" in lower or "no such file" in lower:
             category = "missing_dependency"
@@ -33,13 +34,14 @@ class BottleneckDetector:
             category = "execution"
             impact = "medium"
 
+        now = datetime.now(timezone.utc)
         return {
-            "id": datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"),
+            "id": now.strftime("%Y%m%d%H%M%S%f"),
             "stage": stage,
             "category": category,
             "impact": impact,
             "message": message,
-            "context": context or {},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "context": dict(context or {}),
+            "timestamp": now.isoformat(),
             "resolved": False,
         }
