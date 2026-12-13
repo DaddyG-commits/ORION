@@ -94,6 +94,10 @@ class ComponentValidator:
         timeout: int = 30,
     ) -> dict[str, Any]:
         lang = self._normalize_language(language)
+        resolved_source = Path(source_path).resolve()
+        if not resolved_source.is_file():
+            raise FileNotFoundError(resolved_source)
+
         payload = json.dumps(input_data if input_data is not None else {}, ensure_ascii=False)
 
         if lang == "python":
@@ -106,22 +110,23 @@ class ComponentValidator:
                 "f=getattr(m,'run',None);"
                 "assert callable(f),'Component must define run(input_data)';"
                 "r=f(json.load(sys.stdin));"
-                "assert isinstance(r,dict),"
-                "'run() must return a dictionary';"
+                "assert isinstance(r,dict) and len(r)>0,"
+                "'run() must return a non-empty dictionary';"
                 "json.dump(r,sys.stdout)"
             )
             command = self._docker_base(
-                self.PYTHON_IMAGE, source_path, "/work/component.py"
+                self.PYTHON_IMAGE, resolved_source, "/work/component.py"
             ) + ["python", "-I", "-c", wrapper]
 
         else:
             go_cmd = (
-                "HOME=/tmp GOTOOLCHAIN=local GOPROXY=off "
-                "GOCACHE=/tmp/gocache GOMODCACHE=/tmp/gomodcache "
-                "go run /work/component.go"
+                "set -e; "
+                "export HOME=/tmp GOTOOLCHAIN=local GOPROXY=off "
+                "GOCACHE=/tmp/gocache GOMODCACHE=/tmp/gomodcache; "
+                "go build -o /tmp/worker /work/component.go && /tmp/worker"
             )
             command = self._docker_base(
-                self.GO_IMAGE, source_path, "/work/component.go"
+                self.GO_IMAGE, resolved_source, "/work/component.go"
             ) + ["sh", "-c", go_cmd]
 
         try:
@@ -142,16 +147,18 @@ class ComponentValidator:
             detail = proc.stderr.strip() or proc.stdout.strip()
             raise RuntimeError(detail or "Component execution failed.")
 
+        stdout_clean = (proc.stdout or "").strip()
+        if not stdout_clean:
+            raise RuntimeError("Component returned empty output.")
+
         try:
-            result = json.loads(proc.stdout)
+            result = json.loads(stdout_clean)
         except json.JSONDecodeError:
             raise RuntimeError(
                 "Component did not return valid JSON."
             ) from None
 
-        if not isinstance(result, dict):
-            raise RuntimeError("Component output must be a JSON object.")
+        if not isinstance(result, dict) or not result:
+            raise RuntimeError("Component output must be a non-empty JSON object.")
 
         return result
-
-
