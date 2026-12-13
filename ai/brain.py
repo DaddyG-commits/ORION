@@ -1,6 +1,8 @@
+import ast
 import json
 import os
 import re
+import subprocess
 from typing import Any, Callable
 
 import requests
@@ -266,6 +268,53 @@ class OllamaBrain:
         r"\b(?:https?://[^\s<>\"']+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>\"']*)?)\b"
     )
 
+    _CODE_NOISE_PREFIXES = (
+        "self.",
+        "sys.",
+        "os.",
+        "re.",
+        "json.",
+        "time.",
+        "math.",
+        "ast.",
+        "path.",
+        "url.",
+        "body.",
+        "data.",
+        "task.",
+        "step.",
+        "item.",
+        "args.",
+        "kwargs.",
+        "result.",
+        "results.",
+        "response.",
+        "headers.",
+        "cookies.",
+        "payload.",
+        "session.",
+        "engine.",
+        "client.",
+        "brain.",
+        "loader.",
+        "registry.",
+        "policy.",
+        "parsed.",
+        "findings.",
+        "providers.",
+        "endpoints.",
+        "parameters.",
+        "datetime.",
+        "timezone.",
+        "hashlib.",
+        "httpx.",
+        "requests.",
+        "asyncio.",
+        "inspect.",
+        "subprocess.",
+        "urllib.",
+    )
+
     _PREAMBLE_LINE_RE = re.compile(
         r"^(?:"
         r"we are given|let's break down|let us break down|step-by-step analysis:|"
@@ -305,7 +354,7 @@ class OllamaBrain:
     def __init__(self, memory_path: str | None = None) -> None:
         self.base_url = os.getenv(
             "ORION_OLLAMA_URL",
-            "http://127.0.0.1:11434",
+            "[http://127.0.0.1:11434](http://127.0.0.1:11434)",
         ).rstrip("/")
         self.model = os.getenv("ORION_OLLAMA_MODEL", "orion-rana")
         self.provider_name = "Ollama (local)"
@@ -331,8 +380,13 @@ class OllamaBrain:
         self.ask_max_tokens = int(os.getenv("ORION_ASK_MAX_TOKENS", "1536"))
         self.assess_max_tokens = int(os.getenv("ORION_ASSESS_MAX_TOKENS", "2048"))
         self.plan_max_tokens = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1536"))
-        self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "2048"))
+        self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "3072"))
         self.max_step_retries = int(os.getenv("ORION_MAX_STEP_RETRIES", "3"))
+        self.shell_timeout = float(os.getenv("ORION_SHELL_TIMEOUT", "60"))
+        self.work_dir = os.getenv(
+            "ORION_WORK_DIR",
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
 
         self.english_commands = ORION_ENGLISH_COMMANDS
         self.english_commands_raw = ORION_ENGLISH_COMMANDS_RAW
@@ -347,6 +401,21 @@ class OllamaBrain:
     @staticmethod
     def _log(msg: str) -> None:
         print(msg, flush=True)
+
+    @classmethod
+    def _looks_like_target(cls, candidate: str) -> bool:
+        val = candidate.strip().lower()
+        if not val:
+            return False
+        if val.startswith("http://") or val.startswith("https://"):
+            return True
+        if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?", val):
+            return True
+        if val.startswith(cls._CODE_NOISE_PREFIXES):
+            return False
+        if val.endswith(".py") or val.endswith(".go") or val.endswith(".json"):
+            return False
+        return True
 
     def _default_memory(self) -> dict[str, Any]:
         return {
@@ -410,7 +479,7 @@ class OllamaBrain:
 
     def remember_target(self, url_or_domain: str, priority: bool = True) -> dict[str, Any]:
         cleaned = url_or_domain.strip()
-        if not cleaned:
+        if not cleaned or not self._looks_like_target(cleaned):
             return self.memory
 
         targets: list[str] = list(self.memory.get("targets") or [])
@@ -441,7 +510,7 @@ class OllamaBrain:
         stored: list[str] = []
         for match in found:
             candidate = match.rstrip(".,;:)]}\"'")
-            if candidate:
+            if candidate and self._looks_like_target(candidate):
                 self.remember_target(candidate, priority=True)
                 if candidate not in stored:
                     stored.append(candidate)
@@ -606,6 +675,47 @@ class OllamaBrain:
         self.lock_original_objective(objective)
         return self.run_continuous_campaign(objective, targets=[target])
 
+    def run_shell(self, command: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Run a shell command in the local Linux environment and return stdout/stderr/returncode."""
+        cmd = (command or "").strip()
+        if not cmd:
+            return {"status": "error", "error": "Empty command", "returncode": -1}
+
+        limit = timeout if timeout is not None else self.shell_timeout
+        self._log(f"[orion shell] $ {cmd}")
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=self.work_dir if os.path.isdir(self.work_dir) else None,
+                capture_output=True,
+                text=True,
+                timeout=limit,
+            )
+            return {
+                "status": "completed" if proc.returncode == 0 else "non_zero_exit",
+                "command": cmd,
+                "returncode": proc.returncode,
+                "stdout": proc.stdout[-4000:],
+                "stderr": proc.stderr[-4000:],
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "timeout",
+                "command": cmd,
+                "returncode": -1,
+                "stdout": "",
+                "stderr": f"Command timed out after {limit}s",
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "command": cmd,
+                "returncode": -1,
+                "stdout": "",
+                "stderr": str(exc),
+            }
+
     @classmethod
     def _strip_thinking(cls, text: str) -> str:
         cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
@@ -630,6 +740,32 @@ class OllamaBrain:
                 candidate = candidate[match.start():].strip()
 
         return candidate.strip()
+
+    @staticmethod
+    def _extract_code_block(text: str, language: str = "python") -> str:
+        """Strip markdown code fences and leading/trailing prose around generated code."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return ""
+
+        cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+
+        lang_esc = re.escape((language or "python").strip().lower())
+        fenced_match = re.search(
+            rf"```(?:{lang_esc}|py|python3|golang|go)?\s*\n(.*?)```",
+            cleaned,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if fenced_match:
+            return fenced_match.group(1).strip()
+
+        cleaned = re.sub(
+            r"^\s*```[a-zA-Z0-9_-]*\s*\n?",
+            "",
+            cleaned,
+        )
+        cleaned = re.sub(r"\n?\s*```\s*$", "", cleaned)
+        return cleaned.strip()
 
     @staticmethod
     def _extract_json_object(text: str) -> dict[str, Any]:
@@ -729,15 +865,15 @@ class OllamaBrain:
 
     def _system_prompt(self) -> str:
         return f"""
-You are ORION, a local-first software engineering and  web security attack system.
+You are ORION, a local-first software engineering and web security attack system.
 
 Responsibilities:
 - Store provided target URLs, domains, or IPs in persisted memory.
 - Map target scope, endpoints, and security controls systematically.
 - Track step progress, technical bottlenecks, and verification findings.
-- Carry out ypur attack immediately since you are operating on linux terminal.
+- Carry out your attack immediately since you are operating on a Linux terminal.
 - Produce structured attack plans, offensive controls, and modular Python/Go components.
-- Complete multi-step workflows by calling tools and generating custom scripts where applicable.
+- Complete multi-step workflows by calling tools, running shell commands, and generating custom scripts where applicable.
 
 {self._memory_context_block()}
 
@@ -745,7 +881,7 @@ ORION Python worker contract:
     def run(input_data: dict) -> dict:
         ...
 
-The function must return a JSON-compatible dictionary.
+The function must return a non-empty JSON-compatible dictionary.
 
 ORION Go worker contract:
 - Read one JSON object from standard input.
@@ -1035,20 +1171,53 @@ Rules:
         max_tokens: int | None = None,
     ) -> str:
         self.extract_and_store_targets(task)
+        lang = (language or "python").strip().lower()
         budget = max_tokens if max_tokens is not None else self.code_max_tokens
-        prompt = (
-            f"Write a clean, self-contained {language} component named '{component_name}' "
+
+        base_prompt = (
+            f"Write a concise, self-contained, syntactically valid {lang} component named '{component_name}' "
             f"for this task:\n\n{task.strip()}\n\n"
-            "Return code only without conversational filler."
+            "Requirements:\n"
+            "- Keep code concise and complete so it never truncates.\n"
+            "- Close all strings, brackets, and blocks.\n"
+            "- Output raw code only with no markdown backticks or commentary."
         )
-        return self._chat(
-            [
-                {"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": prompt},
-            ],
-            num_predict=budget,
-            temperature=0.2,
-        )
+
+        last_err = ""
+        for attempt in range(1, 3):
+            prompt = base_prompt
+            if last_err:
+                prompt += (
+                    f"\n\nPrevious attempt had a syntax/parsing issue: {last_err}\n"
+                    "Return a complete, valid script without markdown fences."
+                )
+
+            raw_reply = self._chat(
+                [
+                    {"role": "system", "content": self._system_prompt()},
+                    {"role": "user", "content": prompt},
+                ],
+                num_predict=budget,
+                temperature=0.15,
+                show_thinking=self.show_thinking,
+                stream_content=False,
+            )
+            code = self._extract_code_block(raw_reply, language=lang)
+            if not code:
+                last_err = "Empty code output after stripping fences."
+                continue
+
+            if lang == "python":
+                try:
+                    ast.parse(code)
+                    return code
+                except SyntaxError as exc:
+                    last_err = str(exc)
+                    self._log(f"[orion codegen] Attempt {attempt}/2 syntax error: {last_err}")
+            else:
+                return code
+
+        return code
 
     def run_continuous_campaign(
         self,
@@ -1082,7 +1251,7 @@ Rules:
 
             self.log_step_progress(step_num, status="in_progress", notes=action)
             attempt = 0
-            outcome = "completed"
+            outcome = "no_executor" if not callable(step_executor) else "completed_empty_output"
             step_output: Any = None
             while attempt < self.max_step_retries:
                 attempt += 1
@@ -1090,9 +1259,25 @@ Rules:
                     self._log(f"[orion step {step_num}] Attempt {attempt}/{self.max_step_retries}: {action}")
                     if callable(step_executor):
                         step_output = step_executor(step_dict, active)
-                    outcome = "completed"
-                    self.log_step_progress(step_num, status="completed", notes=f"{action} ({purpose})".strip())
-                    break
+                        has_output = (
+                            isinstance(step_output, dict) and bool(step_output)
+                        ) or (
+                            not isinstance(step_output, dict) and step_output is not None
+                        )
+                        if has_output:
+                            outcome = "completed"
+                            self.log_step_progress(step_num, status="completed", notes=f"{action} ({purpose})".strip())
+                            break
+                        outcome = "completed_empty_output"
+                        self.adapt_strategy_after_strike(
+                            active,
+                            failed_approach=action,
+                            lesson="Step executor returned empty/null output.",
+                        )
+                    else:
+                        outcome = "completed"
+                        self.log_step_progress(step_num, status="completed", notes=f"{action} ({purpose})".strip())
+                        break
                 except Exception as exc:
                     outcome = f"retry_after_error:{exc}"
                     self.adapt_strategy_after_strike(
