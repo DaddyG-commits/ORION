@@ -104,6 +104,44 @@ class OrionEngine:
         with self.history_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    def _record_knowledge_outcome(
+        self,
+        *,
+        component_name: str,
+        language: str,
+        task: str,
+        code: str,
+        outcome_summary: str,
+        attempt: int = 0,
+        last_error: str = "",
+        target: str | None = None,
+    ) -> None:
+        """Distill repair rules and record validated components when knowledge store is enabled."""
+        kb = getattr(self.ai, "knowledge", None)
+        if kb is None:
+            return
+        try:
+            if attempt > 0 and last_error and hasattr(kb, "record_distilled_rule"):
+                target_label = target or "target"
+                kb.record_distilled_rule(
+                    context=component_name,
+                    error_text=last_error,
+                    fix_summary=(
+                        f"Resolved {component_name} on attempt {attempt + 1} for {target_label} "
+                        f"with valid {language} output."
+                    ),
+                )
+            if hasattr(kb, "record_validated_component"):
+                kb.record_validated_component(
+                    name=component_name,
+                    language=language,
+                    task=task,
+                    code=code,
+                    outcome_summary=outcome_summary,
+                )
+        except Exception as exc:
+            self._log(f"[engine] Knowledge store update skipped: {exc}")
+
     def _sync_ai_target(self, target: str | None, *, priority: bool = True) -> None:
         if not target or not hasattr(self.ai, "remember_target"):
             return
@@ -473,13 +511,24 @@ class OrionEngine:
                     "script_path": str(script_path.relative_to(self.root)),
                     "output": output,
                 }
+                ev_summary = json.dumps(self._summarize_evidence(result), default=str)[:400]
+                self._record_knowledge_outcome(
+                    component_name=script_path.stem,
+                    language="python",
+                    task=task,
+                    code=source,
+                    outcome_summary=ev_summary[:240],
+                    attempt=attempt,
+                    last_error=last_error,
+                    target=target_url,
+                )
                 self._log(f"[engine] Reactive probe completed ({script_path.name}).")
                 if hasattr(self.ai, "learn_from_strike"):
                     self.ai.learn_from_strike(
                         target=target_url,
                         technique="reactive_probe",
                         result="completed",
-                        lesson=f"Probe {script_path.name} completed: {json.dumps(self._summarize_evidence(result), default=str)[:400]}",
+                        lesson=f"Probe {script_path.name} completed: {ev_summary}",
                     )
                 if hasattr(self.ai, "log_step_progress"):
                     self.ai.log_step_progress(1, status="completed_reactive_probe", notes=script_path.name)
@@ -1306,8 +1355,18 @@ class OrionEngine:
                 payload,
                 target=str(active_target) if active_target else None,
             )
+            go_status = go_exec.get("status", "completed")
+            if go_status == "completed":
+                self._record_knowledge_outcome(
+                    component_name=slug,
+                    language="go",
+                    task=task,
+                    code=source,
+                    outcome_summary=json.dumps(self._summarize_evidence({"output": go_exec}), default=str)[:240],
+                    target=str(active_target) if active_target else None,
+                )
             return {
-                "status": go_exec.get("status", "completed"),
+                "status": go_status,
                 "language": "go",
                 "artifact": str(out_path.relative_to(self.root)),
                 "target": active_target,
@@ -1354,6 +1413,18 @@ class OrionEngine:
                 else:
                     output = {"generated": True, "script": out_path.name}
 
+                summary_str = json.dumps(self._summarize_evidence({"output": output}), default=str)[:240]
+                self._record_knowledge_outcome(
+                    component_name=slug,
+                    language="python",
+                    task=task,
+                    code=source,
+                    outcome_summary=summary_str,
+                    attempt=attempt,
+                    last_error=last_error,
+                    target=str(active_target) if active_target else None,
+                )
+
                 return {
                     "status": "completed",
                     "language": "python",
@@ -1381,6 +1452,7 @@ class OrionEngine:
 
     def status(self) -> dict[str, Any]:
         mem = getattr(self.ai, "memory", {}) or {}
+        kb = getattr(self.ai, "knowledge", None)
         return {
             "provider": getattr(self.ai, "provider_name", "unknown"),
             "model": getattr(self.ai, "model", "unknown"),
@@ -1388,6 +1460,8 @@ class OrionEngine:
             "targets_count": len(mem.get("targets") or []),
             "strikes_count": len(mem.get("strikes") or []),
             "lessons_count": len(mem.get("lessons_learned") or []),
+            "distilled_rules_count": len(getattr(kb, "rules", []) or []),
+            "validated_components_count": len(getattr(kb, "components", {}) or {}),
             "continuous_mode": mem.get("continuous_mode", True),
             "registered_modules_count": len(self.registry.list_modules()),
         }
