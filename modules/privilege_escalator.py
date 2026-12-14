@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ORION - PRIVILEGE ESCALATION & BOLA ENGINE v1.0
+ORION - PRIVILEGE ESCALATION & BOLA ENGINE v5.2
 Module: PRIVILEGE_ESCALATOR
 """
 
@@ -166,14 +166,19 @@ class PrivilegeEscalator:
         if not self.transport:
             return 0, ""
 
+        req_headers = headers or {}
+
         if hasattr(self.transport, "get") and callable(self.transport.get):
-            res = await _maybe_await(self.transport.get(path, headers=headers or {}))
+            res = await _maybe_await(self.transport.get(path, headers=req_headers))
             if isinstance(res, dict):
                 return int(res.get("status_code", 0) or 0), str(res.get("text") or "")
             return int(getattr(res, "status_code", 0) or 0), str(getattr(res, "text", "") or "")
 
         if hasattr(self.transport, "request") and callable(self.transport.request):
-            raw_res = await _maybe_await(self.transport.request("GET", path))
+            try:
+                raw_res = await _maybe_await(self.transport.request("GET", path, headers=req_headers))
+            except TypeError:
+                raw_res = await _maybe_await(self.transport.request("GET", path))
             if isinstance(raw_res, tuple) and len(raw_res) >= 3:
                 return int(raw_res[0] or 0), str(raw_res[2] or "")
             if isinstance(raw_res, dict):
