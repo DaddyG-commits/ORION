@@ -161,8 +161,11 @@ class OrionEngine:
             )
         return (
             "If `SecureTransport` is available in globals/namespace (not None), instantiate "
-            "`SecureTransport(target)` and use its `.get(...)` / `.request(...)` methods (and "
-            "close it when finished); otherwise fall back to `urllib.request` / `httpx`. "
+            "`SecureTransport(target)`. Note that `.get(...)` and `.post(...)` are async coroutines "
+            "(use `asyncio.run(...)` or `await` inside an async helper), while `.request_sync(...)` "
+            "(returns TransportResponse) and `.request(method, path, payload=...)` (returns "
+            "(status_code, headers, text)) are synchronous; close the transport when finished. "
+            "Otherwise fall back to `urllib.request` / `httpx`. "
             "Inspect actual HTTP status codes, redirect locations, Set-Cookie headers, and cookie "
             "structure (e.g., encrypted iv/value/mac JSON vs. JWT) rather than assuming JWTs or "
             "treating HTTP 200 HTML shells as authenticated access. "
