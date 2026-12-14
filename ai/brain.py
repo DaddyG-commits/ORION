@@ -9,6 +9,11 @@ from typing import Any, Callable
 
 import requests
 
+try:
+    from memory.knowledge_store import OrionKnowledgeStore
+except ImportError:
+    OrionKnowledgeStore = None  # type: ignore[assignment,misc]
+
 
 ORION_ENGLISH_COMMANDS: dict[str, Any] = {
     "header": "ORION's Duties, Objective, Obligations, and Governing Instructions:",
@@ -353,6 +358,29 @@ class OllamaBrain:
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "orion_memory.json"),
         )
         self.memory: dict[str, Any] = self._load_memory()
+
+        store_dir = os.getenv(
+            "ORION_KNOWLEDGE_DIR",
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "memory",
+            ),
+        )
+        self.knowledge = (
+            OrionKnowledgeStore(store_dir=store_dir)
+            if OrionKnowledgeStore is not None
+            else None
+        )
+
+    def _knowledge_context(self, query: str) -> str:
+        kb = getattr(self, "knowledge", None)
+        if kb is None or not hasattr(kb, "format_prompt_context"):
+            return ""
+        try:
+            ctx = kb.format_prompt_context(query)
+            return str(ctx or "").strip()
+        except Exception:
+            return ""
 
     @staticmethod
     def _log(msg: str) -> None:
@@ -1048,12 +1076,14 @@ ORION Go worker contract:
 
         self.extract_and_store_targets(task)
         self.record_objective(task)
+        kb_block = self._knowledge_context(task)
+        kb_section = f"\n{kb_block}\n" if kb_block else "\n"
 
         prompt = f"""
 Analyze this task:
 
 {task}
-
+{kb_section}
 Ground steps in observable HTTP responses, redirects, and actual cookie/token formats rather than unverified JWT assumptions.
 Return a single valid JSON object only with these exact keys:
 {{
@@ -1167,9 +1197,13 @@ Rules:
             else "- Use Go standard-library packages only.\n"
         )
 
+        kb_block = self._knowledge_context(f"{component_name} {task}")
+        kb_section = f"\n{kb_block}\n" if kb_block else "\n"
+
         base_prompt = (
             f"Write a concise, self-contained, syntactically valid {lang} component named '{component_name}' "
-            f"for this task:\n\n{task.strip()}\n\n"
+            f"for this task:\n\n{task.strip()}\n"
+            f"{kb_section}\n"
             "Requirements:\n"
             f"{stdlib_rule}"
             "- Keep code concise and complete so it never truncates.\n"
