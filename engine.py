@@ -199,11 +199,14 @@ class OrionEngine:
             )
         return (
             "If `SecureTransport` is available in globals/namespace (not None), instantiate "
-            "`SecureTransport(target)`. Note that `.get(...)` and `.post(...)` are async coroutines "
-            "(use `asyncio.run(...)` or `await` inside an async helper), while `.request_sync(...)` "
+            "`SecureTransport(target)`. Note that `.get(...)`, `.post(...)`, and `.close()` may be "
+            "async coroutines (use `asyncio.run(...)` or `inspect.isawaitable(...)` to await/close "
+            "them cleanly and never leave unawaited coroutines), while `.request_sync(...)` "
             "(returns TransportResponse) and `.request(method, path, payload=...)` (returns "
-            "(status_code, headers, text)) are synchronous; close the transport when finished. "
+            "(status_code, headers, text)) are synchronous. "
             "Otherwise fall back to `urllib.request` / `httpx`. "
+            "Never place `break` or `continue` outside an active `for` or `while` loop. "
+            "Keep the code concise and self-contained (under ~90 lines). "
             "Inspect actual HTTP status codes, redirect locations, Set-Cookie headers, and cookie "
             "structure (e.g., encrypted iv/value/mac JSON vs. JWT) rather than assuming JWTs or "
             "treating HTTP 200 HTML shells as authenticated access. "
