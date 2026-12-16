@@ -15,7 +15,7 @@ from builders.python_builder import write_python_script
 from core.loader import SafeModuleLoader
 from core.permissions import ScopePolicy
 from core.registry import ModuleRegistry
-from memory.knowledge_store import ORION Knowledge Store
+from memory.knowledge_store import OrionKnowledgeStore
 from core.web_assessor import RedTeamWebAssessor
 
 try:
