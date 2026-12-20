@@ -219,6 +219,11 @@ class OllamaBrain:
         r"\b(?:https?://[^\s<>\"']+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>\"']*)?)\b"
     )
 
+    _HOST_RE = re.compile(
+        r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+        re.IGNORECASE,
+    )
+
     _CODE_NOISE_PREFIXES = (
         "self.",
         "sys.",
@@ -264,6 +269,22 @@ class OllamaBrain:
         "inspect.",
         "subprocess.",
         "urllib.",
+        "http.client",
+        "http.cookiejar",
+        "modules.transport",
+        "core.",
+    )
+
+    _LESSON_NOISE_TOKENS = (
+        "[Errno ",
+        "File name too long",
+        "Traceback (most recent call last)",
+        "HTTPConnectionPool(",
+        "Connection refused",
+        "cannot import name ",
+        "No module named ",
+        "SecureTransport.",
+        "SecureTransport module unavailable",
     )
 
     _PREAMBLE_LINE_RE = re.compile(
@@ -319,12 +340,8 @@ class OllamaBrain:
         self.base_url = self._sanitize_ollama_url(os.getenv("ORION_OLLAMA_URL"))
         self.model = (os.getenv("ORION_OLLAMA_MODEL") or "orion-rana").strip()
         self.provider_name = "Ollama (local)"
-        self.timeout = float(
-            os.getenv("ORION_OLLAMA_TIMEOUT", "600")
-        )
-        self.chunk_timeout = float(
-            os.getenv("ORION_OLLAMA_CHUNK_TIMEOUT", "600")
-        )
+        self.timeout = float(os.getenv("ORION_OLLAMA_TIMEOUT", "600"))
+        self.chunk_timeout = float(os.getenv("ORION_OLLAMA_CHUNK_TIMEOUT", "600"))
         self.keep_alive = os.getenv("ORION_OLLAMA_KEEP_ALIVE", "30m")
         self.show_thinking = os.getenv("ORION_SHOW_THINKING", "1").strip().lower() in {
             "1",
@@ -388,18 +405,25 @@ class OllamaBrain:
 
     @classmethod
     def _looks_like_target(cls, candidate: str) -> bool:
-        val = candidate.strip().lower()
-        if not val:
+        val = (candidate or "").strip().rstrip(".,;:)]}\"'").lower()
+        if not val or "{" in val or "}" in val:
             return False
-        if val.startswith("http://") or val.startswith("https://"):
+        if val.startswith(("http://", "https://")):
+            host = val.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+            return bool(
+                re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host)
+                or cls._HOST_RE.match(host)
+            )
+        host = val.split("/", 1)[0].split(":", 1)[0]
+        if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
             return True
-        if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?", val):
-            return True
-        if val.startswith(cls._CODE_NOISE_PREFIXES):
+        if host.startswith(cls._CODE_NOISE_PREFIXES):
             return False
-        if val.endswith((".py", ".go", ".json", ".toml", ".yaml", ".yml", ".md", ".txt", ".log")):
+        if host.endswith(
+            (".py", ".go", ".json", ".toml", ".yaml", ".yml", ".md", ".txt", ".log")
+        ):
             return False
-        return True
+        return bool(cls._HOST_RE.match(host))
 
     def _default_memory(self) -> dict[str, Any]:
         return {
@@ -429,6 +453,9 @@ class OllamaBrain:
             except (OSError, json.JSONDecodeError):
                 pass
         base["author"] = "DaddyG"
+        base["targets"] = [t for t in base["targets"] if isinstance(t, str) and self._looks_like_target(t)]
+        if base.get("active_target") and not self._looks_like_target(str(base["active_target"])):
+            base["active_target"] = base["targets"][0] if base["targets"] else None
         try:
             parent = os.path.dirname(self.memory_path)
             if parent:
@@ -462,7 +489,7 @@ class OllamaBrain:
         return "\n".join(lines)
 
     def remember_target(self, url_or_domain: str, priority: bool = True) -> dict[str, Any]:
-        cleaned = url_or_domain.strip()
+        cleaned = (url_or_domain or "").strip()
         if not cleaned or not self._looks_like_target(cleaned):
             return self.memory
 
@@ -571,6 +598,14 @@ class OllamaBrain:
         self._save_memory()
         self._log(f"[orion bottleneck] {name} ({impact}): {reason}")
 
+    def _sanitize_lesson(self, learned: str) -> str:
+        collapsed = " ".join((learned or "").split()).split(" | output:", 1)[0].strip()
+        if not collapsed or len(collapsed) > 240:
+            return ""
+        if any(tok in collapsed for tok in self._LESSON_NOISE_TOKENS):
+            return ""
+        return collapsed
+
     def record_strike(
         self,
         target: str,
@@ -578,26 +613,33 @@ class OllamaBrain:
         outcome: str,
         learned: str = "",
     ) -> dict[str, Any]:
-        self.remember_target(target, priority=True)
+        safe_target = target if self._looks_like_target(target) else (self.memory.get("active_target") or "unknown")
+        if self._looks_like_target(target):
+            self.remember_target(target, priority=True)
+
+        cleaned_learned = self._sanitize_lesson(learned)
         entry = {
-            "target": target,
+            "target": safe_target,
             "action": action,
             "outcome": outcome,
-            "learned": learned,
+            "learned": cleaned_learned,
         }
         strikes: list[dict[str, Any]] = list(self.memory.get("strikes") or [])
         strikes.append(entry)
-        self.memory["strikes"] = strikes
+        self.memory["strikes"] = strikes[-200:]
 
-        if learned.strip():
+        if outcome == "completed" and cleaned_learned:
             lessons: list[str] = list(self.memory.get("lessons_learned") or [])
-            lesson_item = f"[{target} | {action}] {learned.strip()}"
+            lesson_item = f"[{safe_target} | {action}] {cleaned_learned}"
             if lesson_item not in lessons:
                 lessons.append(lesson_item)
-            self.memory["lessons_learned"] = lessons
+            self.memory["lessons_learned"] = lessons[-200:]
 
         self._save_memory()
-        self._log(f"[orion strike] {target} :: {action} -> {outcome}" + (f" | {learned}" if learned else ""))
+        self._log(
+            f"[orion strike] {safe_target} :: {action} -> {outcome}"
+            + (f" | {cleaned_learned}" if cleaned_learned else "")
+        )
         return entry
 
     def learn_from_strike(
@@ -743,11 +785,7 @@ class OllamaBrain:
         if fenced_match:
             return fenced_match.group(1).strip()
 
-        cleaned = re.sub(
-            r"^\s*```[a-zA-Z0-9_-]*\s*\n?",
-            "",
-            cleaned,
-        )
+        cleaned = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
         cleaned = re.sub(r"\n?\s*```\s*$", "", cleaned)
         return cleaned.strip()
 
@@ -836,8 +874,11 @@ class OllamaBrain:
 
     def _memory_context_block(self) -> str:
         active = self.memory.get("active_target") or "none"
-        targets = self.memory.get("targets") or []
-        lessons = (self.memory.get("lessons_learned") or [])[-10:]
+        targets = [t for t in (self.memory.get("targets") or []) if self._looks_like_target(str(t))]
+        lessons = [
+            item for item in (self.memory.get("lessons_learned") or [])
+            if self._sanitize_lesson(str(item))
+        ][-10:]
         recent_strikes = (self.memory.get("strikes") or [])[-5:]
         return (
             "Persisted Memory State:\n"
@@ -1192,7 +1233,7 @@ Rules:
         budget = max_tokens if max_tokens is not None else self.code_max_tokens
 
         stdlib_rule = (
-            "- Prefer Python standard library modules (json, base64, re, urllib.request, urllib.parse, ssl, http.cookiejar) and installed packages; never import unavailable modules like 'jwt'.\n"
+            "- Prefer Python standard library modules (json, base64, re, urllib.request, urllib.parse, ssl) and installed packages; never import unavailable modules like 'jwt'.\n"
             if lang == "python"
             else "- Use Go standard-library packages only.\n"
         )
@@ -1283,11 +1324,16 @@ Rules:
         if isinstance(step_output, dict):
             ev = step_output.get("evidence_summary")
             if isinstance(ev, dict) and ev:
-                return json.dumps(ev, default=str)[:320]
+                sanitized_ev = {
+                    k: v for k, v in ev.items()
+                    if k not in ("headers", "cookies")
+                }
+                return json.dumps(sanitized_ev, default=str)[:320]
             trimmed = {
                 k: v
                 for k, v in step_output.items()
-                if k not in ("results", "raw_html", "html") and v is not None
+                if k not in ("results", "raw_html", "html", "headers", "cookies", "evidence_summary")
+                and v is not None
             }
             return json.dumps(trimmed, default=str)[:320]
         return str(step_output or "")[:320]
@@ -1361,7 +1407,7 @@ Rules:
                     if attempt >= self.max_step_retries:
                         self.log_step_progress(step_num, status="failed", notes=str(exc))
 
-            out_summary = self._compact_step_output(step_output)
+            out_summary = self._compact_step_output(step_output) if outcome == "completed" else ""
             learned_text = f"{purpose} | output: {out_summary}".strip(" |") if out_summary else purpose
             strike = self.record_strike(
                 target=active,
@@ -1369,7 +1415,12 @@ Rules:
                 outcome=outcome,
                 learned=learned_text,
             )
-            strike["output"] = step_output
+            if isinstance(step_output, dict):
+                compact_output = dict(step_output)
+                compact_output.pop("evidence_summary", None)
+                strike["output"] = compact_output
+            else:
+                strike["output"] = step_output
             results.append(strike)
 
         return {
