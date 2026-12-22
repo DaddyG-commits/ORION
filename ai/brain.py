@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -50,7 +51,7 @@ ORION_MODULE_CATALOG: dict[str, dict[str, str]] = {
     },
     "payloads": {
         "source": "modules/payloads.py",
-        "ability": "Supplies reusable test payloads and mutation templates for targeted verification.",
+        "ability": "Supplies reusable test payloads and mutation templates for targeted verification (not a recon scanner).",
     },
     "privilege_escalator": {
         "source": "modules/privilege_escalator.py",
@@ -298,6 +299,8 @@ class OllamaBrain:
     side_by_side_commands: list[dict[str, str]] = ORION_SIDE_BY_SIDE_COMMANDS
     module_catalog: dict[str, dict[str, str]] = ORION_MODULE_CATALOG
 
+    _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
     _TARGET_RE = re.compile(
         r"\b(?:https?://[^\s<>\"']+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>\"']*)?)\b"
     )
@@ -444,6 +447,7 @@ class OllamaBrain:
         self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "3072"))
         self.max_step_retries = int(os.getenv("ORION_MAX_STEP_RETRIES", "3"))
         self.shell_timeout = float(os.getenv("ORION_SHELL_TIMEOUT", "60"))
+        self.module_read_max_chars = int(os.getenv("ORION_MODULE_READ_MAX_CHARS", "8000"))
         self.work_dir = os.getenv(
             "ORION_WORK_DIR",
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -473,6 +477,141 @@ class OllamaBrain:
             else None
         )
 
+        if os.getenv("ORION_AUTO_LEARN_MODULES", "1").strip().lower() in {"1", "true", "yes", "on"}:
+            try:
+                self.learn_from_modules()
+            except Exception:
+                pass
+
+    def _resolve_module_path(self, name: str) -> str | None:
+        cleaned = (name or "").strip()
+        if cleaned.endswith(".py"):
+            cleaned = cleaned[:-3]
+        if not self._MODULE_NAME_RE.fullmatch(cleaned):
+            return None
+        modules_dir = os.path.abspath(os.path.join(self.work_dir, "modules"))
+        candidate = os.path.abspath(os.path.join(modules_dir, f"{cleaned}.py"))
+        if os.path.dirname(candidate) != modules_dir or not os.path.isfile(candidate):
+            return None
+        return candidate
+
+    def read_module_source(self, name: str, *, max_chars: int | None = None) -> str:
+        """Read a module's Python source code from modules/ safely."""
+        path = self._resolve_module_path(name)
+        if not path:
+            raise FileNotFoundError(f"Module source not found for '{name}'.")
+        limit = max_chars if max_chars is not None else self.module_read_max_chars
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if limit > 0 and len(text) > limit:
+            return text[:limit] + f"\n# ... truncated ({len(text) - limit} chars remaining)"
+        return text
+
+    def _analyze_module_ast(self, name: str, file_path: str) -> dict[str, Any]:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+            source = fh.read()
+
+        sha256 = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        doc = ""
+        imports: list[str] = []
+        classes: list[str] = []
+        functions: list[str] = []
+        has_run = False
+        explicit_version: int | str | None = None
+
+        try:
+            tree = ast.parse(source)
+            raw_doc = (ast.get_docstring(tree) or "").strip()
+            doc = " ".join(raw_doc.splitlines())[:240]
+
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imports.append(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imports.append(node.module.split(".")[0])
+                elif isinstance(node, ast.ClassDef):
+                    classes.append(node.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    functions.append(node.name)
+                    if node.name in {"run", "execute"}:
+                        has_run = True
+                elif isinstance(node, ast.Assign):
+                    targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                    if any(t in {"__version__", "VERSION", "MODULE_VERSION"} for t in targets):
+                        if isinstance(node.value, ast.Constant):
+                            explicit_version = node.value.value
+        except SyntaxError as exc:
+            doc = f"syntax_error: {exc}"
+
+        catalog_entry = self.module_catalog.get(name, {})
+        summary = doc or catalog_entry.get("ability") or "Local Python module."
+        return {
+            "name": name,
+            "source": f"modules/{name}.py",
+            "sha256": sha256,
+            "explicit_version": explicit_version,
+            "summary": summary,
+            "has_run": has_run,
+            "imports": sorted(set(imports))[:12],
+            "classes": classes[:8],
+            "functions": functions[:12],
+            "lines": len(source.splitlines()),
+        }
+
+    def learn_from_modules(
+        self,
+        *,
+        max_chars_per_module: int = 2400,
+        force: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Read every module in modules/, extract AST/source capabilities, and store in memory/knowledge."""
+        modules_dir = os.path.join(self.work_dir, "modules")
+        learned_map: dict[str, dict[str, Any]] = dict(self.memory.get("module_knowledge") or {})
+        changed = False
+
+        if os.path.isdir(modules_dir):
+            for entry in sorted(os.listdir(modules_dir)):
+                if not entry.endswith(".py") or entry.startswith("__"):
+                    continue
+                name = entry[:-3]
+                path = os.path.join(modules_dir, entry)
+                info = self._analyze_module_ast(name, path)
+                prev = learned_map.get(name) or {}
+
+                if not force and prev.get("sha256") == info["sha256"] and prev.get("summary"):
+                    continue
+
+                source_excerpt = self.read_module_source(name, max_chars=max_chars_per_module)
+                entry_record = {
+                    **info,
+                    "source_excerpt": source_excerpt,
+                }
+                learned_map[name] = entry_record
+                changed = True
+
+                kb = getattr(self, "knowledge", None)
+                if kb is not None and hasattr(kb, "record_validated_component"):
+                    try:
+                        kb.record_validated_component(
+                            name=f"module:{name}",
+                            language="python",
+                            task=f"Inspect module {name} capabilities",
+                            code=source_excerpt[:2000],
+                            outcome_summary=(
+                                f"{info['summary']} | functions={','.join(info['functions'][:6])} "
+                                f"| has_run={info['has_run']}"
+                            )[:240],
+                        )
+                    except Exception:
+                        pass
+
+        if changed:
+            self.memory["module_knowledge"] = learned_map
+            self._save_memory()
+
+        return learned_map
+
     def _read_module_docstring(self, file_path: str) -> str:
         try:
             with open(file_path, "r", encoding="utf-8") as fh:
@@ -484,8 +623,9 @@ class OllamaBrain:
             return ""
 
     def get_registered_modules(self) -> list[dict[str, str]]:
-        """Discover modules in work_dir/modules/ and enrich with ORION_MODULE_CATALOG."""
+        """Discover modules in work_dir/modules/ and enrich with learned AST/catalog facts."""
         modules_dir = os.path.join(self.work_dir, "modules")
+        learned_map: dict[str, dict[str, Any]] = dict(self.memory.get("module_knowledge") or {})
         discovered: dict[str, dict[str, str]] = {}
 
         if os.path.isdir(modules_dir):
@@ -496,16 +636,20 @@ class OllamaBrain:
                 rel_source = f"modules/{entry}"
                 abs_path = os.path.join(modules_dir, entry)
                 catalog_entry = self.module_catalog.get(name, {})
+                learned = learned_map.get(name, {})
                 docstring = self._read_module_docstring(abs_path)
+                funcs = learned.get("functions") or []
+                fn_hint = f" [fn: {', '.join(funcs[:6])}]" if funcs else ""
                 ability = (
                     catalog_entry.get("ability")
                     or docstring
+                    or learned.get("summary")
                     or "Registered local Python module; inspect source before custom replacement."
-                )
+                ) + fn_hint
                 discovered[name] = {
                     "name": name,
                     "source": rel_source,
-                    "ability": ability,
+                    "ability": ability.strip(),
                     "status": "approved",
                 }
 
@@ -523,12 +667,12 @@ class OllamaBrain:
     def format_module_inventory(self) -> str:
         mods = self.get_registered_modules()
         lines = [
-            f"Registered Modules ({len(mods)} available in modules/):",
+            f"Registered Modules ({len(mods)} available in modules/ — do NOT omit any):",
             "How to use them: run `exec <module>` or import `modules.<module>` and call `run(input_data: dict) -> dict`.",
             "Rule: ALWAYS use matching registered modules first. Only generate custom Python/Go components when existing modules cannot handle the task.",
         ]
-        for m in mods:
-            lines.append(f"- {m['name']} ({m['source']}): {m['ability']}")
+        for idx, m in enumerate(mods, start=1):
+            lines.append(f"{idx}. {m['name']} ({m['source']}): {m['ability']}")
         return "\n".join(lines)
 
     def _knowledge_context(self, query: str) -> str:
@@ -579,6 +723,7 @@ class OllamaBrain:
             "strikes": [],
             "lessons_learned": [],
             "validated_components": {},
+            "module_knowledge": {},
             "continuous_mode": True,
         }
 
