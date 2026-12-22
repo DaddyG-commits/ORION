@@ -64,13 +64,26 @@ class ModuleRegistry:
             raise
 
     def list_modules(self) -> list[dict[str, Any]]:
-        return [
-            {"name": name, **record}
-            for name, record in self._read().items()
-        ]
+        modules: list[dict[str, Any]] = []
+        for name, record in self._read().items():
+            rec = dict(record) if isinstance(record, dict) else {}
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+            sha = rec.get("sha256") or meta.get("sha256")
+            if sha and "sha256" not in rec:
+                rec["sha256"] = sha
+            modules.append({"name": name, **rec})
+        return modules
 
     def get(self, name: str) -> dict[str, Any] | None:
-        return self._read().get(name)
+        record = self._read().get(name)
+        if not isinstance(record, dict):
+            return None
+        out = dict(record)
+        meta = out.get("metadata") if isinstance(out.get("metadata"), dict) else {}
+        sha = out.get("sha256") or meta.get("sha256")
+        if sha and "sha256" not in out:
+            out["sha256"] = sha
+        return out
 
     def register(
         self,
@@ -78,18 +91,56 @@ class ModuleRegistry:
         source: str,
         approved: bool = False,
         metadata: dict[str, Any] | None = None,
+        *,
+        language: str | None = None,
+        version: int | None = None,
+        sha256: str | None = None,
     ) -> None:
         data = self._read()
-        previous = data.get(name) or {}
+        previous = data.get(name) if isinstance(data.get(name), dict) else {}
         prev_meta = previous.get("metadata") if isinstance(previous.get("metadata"), dict) else {}
         merged_meta = {**prev_meta, **(metadata or {})}
 
-        record = {
+        resolved_sha = sha256 or merged_meta.get("sha256") or previous.get("sha256")
+        if resolved_sha:
+            merged_meta["sha256"] = resolved_sha
+
+        prev_version_raw = previous.get("version", 0)
+        try:
+            prev_version = int(prev_version_raw)
+        except (TypeError, ValueError):
+            prev_version = 0
+
+        if version is not None and int(version) > 0:
+            resolved_version = int(version)
+        elif prev_version > 0:
+            prev_sha = previous.get("sha256") or prev_meta.get("sha256")
+            if resolved_sha and prev_sha and resolved_sha == prev_sha:
+                resolved_version = prev_version
+            else:
+                resolved_version = prev_version + 1
+        else:
+            resolved_version = 1
+
+        prev_status = previous.get("status")
+        if approved:
+            resolved_status = "integrated" if prev_status == "integrated" else "approved"
+        else:
+            resolved_status = prev_status if prev_status in self.ALLOWED_STATUSES else "generated"
+
+        resolved_language = (
+            language
+            or merged_meta.get("language")
+            or previous.get("language")
+            or "python"
+        )
+
+        record: dict[str, Any] = {
             "source": source,
-            "approved": approved,
-            "status": "approved" if approved else "generated",
-            "language": merged_meta.get("language", previous.get("language")),
-            "version": int(previous.get("version", 0)) + 1,
+            "approved": bool(approved or prev_status == "integrated"),
+            "status": resolved_status,
+            "language": resolved_language,
+            "version": resolved_version,
             "created_at": previous.get(
                 "created_at",
                 datetime.now(timezone.utc).isoformat(),
@@ -97,12 +148,17 @@ class ModuleRegistry:
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "metadata": merged_meta,
         }
+        if resolved_sha:
+            record["sha256"] = resolved_sha
 
         data[name] = record
         self._write(data)
 
     def approve(self, name: str) -> None:
         if self.get(name) is None:
+            return
+        current = self.get(name) or {}
+        if current.get("status") == "integrated":
             return
         self.update_status(name, "approved")
 
