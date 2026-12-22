@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,14 +49,29 @@ class OrionKnowledgeStore:
         except (OSError, json.JSONDecodeError):
             return {}
 
-    def _save(self) -> None:
-        tmp_rules = self.rules_path.with_suffix(".tmp")
-        tmp_rules.write_text(json.dumps(self.rules, indent=2, default=str), encoding="utf-8")
-        os.replace(tmp_rules, self.rules_path)
+    def _atomic_write_json(self, target: Path, payload: Any) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}-",
+            suffix=".tmp",
+            dir=str(self.store_dir),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, default=str)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            raise
 
-        tmp_comp = self.components_path.with_suffix(".tmp")
-        tmp_comp.write_text(json.dumps(self.components, indent=2, default=str), encoding="utf-8")
-        os.replace(tmp_comp, self.components_path)
+    def _save(self) -> None:
+        self._atomic_write_json(self.rules_path, self.rules)
+        self._atomic_write_json(self.components_path, self.components)
 
     @classmethod
     def _tokenize(cls, text: str) -> set[str]:
@@ -71,6 +87,7 @@ class OrionKnowledgeStore:
             "cookies": ("cookie", "xsrf", "csrf", "session", "set-cookie", "jwt"),
             "auth": ("auth", "login", "401", "403", "redirect", "privilege", "bola"),
             "parsing": ("json", "ast", "syntaxerror", "decode", "parse"),
+            "modules": ("module", "payload", "fuzz", "websocket", "telemetry"),
         }
         for tag, needles in tag_map.items():
             if any(needle in low for needle in needles):
@@ -121,16 +138,20 @@ class OrionKnowledgeStore:
         outcome_summary: str = "",
     ) -> dict[str, Any]:
         """Index a component only after validation and execution succeed."""
-        comp_key = f"{(language or 'python').lower()}:{(name or 'component').strip()}"
+        lang = (language or "python").lower().strip()
+        clean_name = (name or "component").strip()
+        comp_key = f"{lang}:{clean_name}"
+        prev = self.components.get(comp_key) or {}
+
         entry = {
-            "name": name,
-            "language": (language or "python").lower(),
+            "name": clean_name,
+            "language": lang,
             "task": (task or "").strip()[:300],
-            "tags": self._infer_tags(f"{task} {code[:600]}"),
+            "tags": self._infer_tags(f"{clean_name} {task} {code[:600]}"),
             "outcome_summary": (outcome_summary or "").strip()[:260],
             "code_excerpt": (code or "").strip()[:1800],
             "validated_at": datetime.now(timezone.utc).isoformat(),
-            "uses": int((self.components.get(comp_key) or {}).get("uses", 0)) + 1,
+            "uses": int(prev.get("uses", 0)) + 1,
         }
         self.components[comp_key] = entry
         self._save()
@@ -141,7 +162,7 @@ class OrionKnowledgeStore:
         query: str,
         *,
         max_rules: int = 5,
-        max_components: int = 2,
+        max_components: int = 3,
     ) -> dict[str, list[dict[str, Any]]]:
         """Rank distilled rules and validated components by token and tag overlap."""
         q_tokens = self._tokenize(query)
