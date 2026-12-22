@@ -51,7 +51,7 @@ ORION_MODULE_CATALOG: dict[str, dict[str, str]] = {
     },
     "payloads": {
         "source": "modules/payloads.py",
-        "ability": "Supplies reusable test payloads and mutation templates for targeted verification (not a recon scanner).",
+        "ability": "Supplies reusable test payloads and mutation templates for targeted and a c2 stager (not a recon scanner).",
     },
     "privilege_escalator": {
         "source": "modules/privilege_escalator.py",
