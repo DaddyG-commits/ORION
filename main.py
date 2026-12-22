@@ -290,14 +290,17 @@ def handle(engine: OrionEngine, command: str) -> bool:
         table.add_column("Language")
         table.add_column("Version")
         table.add_column("Status")
+        table.add_column("Hash", style="dim")
         table.add_column("Source")
 
         for item in modules:
+            digest = str(item.get("sha256") or item.get("hash") or "")[:8] or "-"
             table.add_row(
-                item["name"],
-                str(item.get("language") or "unknown"),
+                str(item.get("name") or "unknown"),
+                str(item.get("language") or "python"),
                 str(item.get("version", 1)),
                 str(item.get("status", "unknown")),
+                digest,
                 str(item.get("source", "unknown")),
             )
 
@@ -315,9 +318,15 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "sync":
         synced = engine.sync_modules(approve=True)
+        by_name = {
+            str(m.get("name")): m
+            for m in engine.registry.list_modules()
+            if isinstance(m, dict) and m.get("name")
+        }
         console.print(f"Synced and approved {len(synced)} module(s).")
         for name in synced:
-            console.print(f" • {name}")
+            ver = by_name.get(name, {}).get("version", "?")
+            console.print(f" • {name} (v{ver})")
         return True
 
     if action == "exec":
@@ -326,7 +335,8 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         module_name = parts[1]
-        raw_json = clean_cmd.split(maxsplit=2)[2].strip() if len(clean_cmd.split(maxsplit=2)) > 2 else ""
+        split_cmd = clean_cmd.split(maxsplit=2)
+        raw_json = split_cmd[2].strip() if len(split_cmd) > 2 else ""
         input_data: dict = {}
 
         if raw_json:
@@ -368,11 +378,11 @@ def handle(engine: OrionEngine, command: str) -> bool:
             engine.ai.extract_and_store_targets(task)
         _show_target_bar(engine, "Planning")
 
-        plan = engine.plan(task)
+        plan_obj = engine.plan(task)
 
         console.print(
             Panel(
-                json.dumps(plan, indent=2, ensure_ascii=False),
+                json.dumps(plan_obj, indent=2, ensure_ascii=False, default=str),
                 title=f"Engineering Plan • Target: {escape(_active_target(engine))}",
                 border_style="cyan",
             )
@@ -385,7 +395,12 @@ def handle(engine: OrionEngine, command: str) -> bool:
             return True
 
         language = parts[1].lower()
-        task = clean_cmd.split(maxsplit=2)[2].strip()
+        split_cmd = clean_cmd.split(maxsplit=2)
+        task = split_cmd[2].strip() if len(split_cmd) > 2 else ""
+        if not task:
+            console.print("[yellow]Usage: run <python|go> <task>[/yellow]")
+            return True
+
         if hasattr(engine.ai, "extract_and_store_targets"):
             engine.ai.extract_and_store_targets(task)
         _show_target_bar(engine, f"Run ({language})")
