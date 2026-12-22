@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import inspect
 import json
 import re
@@ -15,8 +16,8 @@ from builders.python_builder import write_python_script
 from core.loader import SafeModuleLoader
 from core.permissions import ScopePolicy
 from core.registry import ModuleRegistry
-from memory.knowledge_store import OrionKnowledgeStore
 from core.web_assessor import RedTeamWebAssessor
+from memory.knowledge_store import OrionKnowledgeStore
 
 try:
     from modules.transport import SecureTransport
@@ -95,6 +96,61 @@ class OrionEngine:
     @staticmethod
     def _log(message: str) -> None:
         print(message, flush=True)
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _extract_module_version_literal(path: Path) -> int | None:
+        """Read an explicit integer __version__ or VERSION literal from a module if present."""
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if any(t in ("__version__", "VERSION", "MODULE_VERSION") for t in targets):
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                        return node.value.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id in ("__version__", "VERSION", "MODULE_VERSION"):
+                    val = getattr(node.value, "value", None)
+                    if isinstance(val, int):
+                        return val
+        return None
+
+    def _compute_module_version(
+        self,
+        mod_file: Path,
+        file_hash: str,
+        existing_record: dict[str, Any] | None,
+    ) -> int:
+        """Determine accurate module version without clobbering unchanged registry entries."""
+        explicit_ver = self._extract_module_version_literal(mod_file)
+        if explicit_ver is not None and explicit_ver > 0:
+            return explicit_ver
+
+        if isinstance(existing_record, dict):
+            prev_ver_raw = existing_record.get("version")
+            try:
+                prev_ver = int(prev_ver_raw)
+            except (TypeError, ValueError):
+                prev_ver = 0
+
+            prev_hash = existing_record.get("sha256") or existing_record.get("hash")
+            if prev_ver > 0:
+                if not prev_hash or prev_hash == file_hash:
+                    return prev_ver
+                return prev_ver + 1
+
+        return 1
 
     def _record_event(self, event: dict[str, Any]) -> None:
         record = {
@@ -1199,7 +1255,6 @@ class OrionEngine:
             step_executor=executor,
         )
 
-        # Attach concrete summaries to each completed step so callers/UI can inspect real outputs.
         for step_entry in campaign_res.get("completed_steps") or []:
             if isinstance(step_entry, dict) and "output" in step_entry:
                 step_entry["evidence_summary"] = self._summarize_evidence(step_entry.get("output"))
@@ -1262,6 +1317,10 @@ class OrionEngine:
                 continue
 
             rel_source = str(mod_file.relative_to(self.root))
+            file_hash = self._file_sha256(mod_file)
+            existing_record = self.registry.get(mod_name) if hasattr(self.registry, "get") else None
+            version = self._compute_module_version(mod_file, file_hash, existing_record)
+
             kwargs: dict[str, Any] = {}
             if "name" in params:
                 kwargs["name"] = mod_name
@@ -1271,8 +1330,14 @@ class OrionEngine:
                 kwargs["path"] = rel_source
             if "language" in params:
                 kwargs["language"] = "python"
+            if "version" in params:
+                kwargs["version"] = version
+            if "sha256" in params:
+                kwargs["sha256"] = file_hash
+            elif "hash" in params:
+                kwargs["hash"] = file_hash
             if "approved" in params:
-                kwargs["approved"] = approve
+                kwargs["approved"] = approve or bool((existing_record or {}).get("approved", False))
 
             if kwargs:
                 reg_fn(**kwargs)
@@ -1280,7 +1345,8 @@ class OrionEngine:
                 reg_fn(mod_name, rel_source)
 
             if approve and hasattr(self.registry, "approve"):
-                self.registry.approve(mod_name)
+                if not (existing_record or {}).get("approved", False):
+                    self.registry.approve(mod_name)
 
             synced.append(mod_name)
         return synced
