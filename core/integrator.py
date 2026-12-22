@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -25,6 +26,14 @@ class ModuleIntegrator:
 
         self.modules_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     @classmethod
     def _normalize_component_name(cls, name: str, suffix: str) -> str:
@@ -92,10 +101,12 @@ class ModuleIntegrator:
                 except OSError:
                     pass
 
+        file_hash = self._file_sha256(destination)
         merged_metadata: dict[str, Any] = {
             **(metadata or {}),
             "language": lang,
             "integration": "isolated_worker",
+            "sha256": file_hash,
         }
         if backup_rel is not None:
             merged_metadata["previous_backup"] = backup_rel
@@ -105,6 +116,8 @@ class ModuleIntegrator:
             str(destination.relative_to(self.root)),
             approved=True,
             metadata=merged_metadata,
+            language=lang,
+            sha256=file_hash,
         )
 
         if hasattr(self.registry, "update_status"):
