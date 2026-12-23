@@ -1065,6 +1065,79 @@ class OrionEngine:
         self._log(f"[engine] Assessment completed for {target_url}.")
         return enriched_report
 
+    def attack_target(
+        self,
+        target: str,
+        *,
+        client_id: str | None = None,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute all registered/approved modules against a target without LLM narration."""
+        target_url = self._normalize_target_url(target)
+        if not target_url:
+            raise ValueError("A valid target is required for attack_target.")
+
+        self._sync_ai_target(target_url, priority=True)
+        modules_meta = self.registry.list_modules()
+        results: dict[str, Any] = {}
+        succeeded = 0
+        failed = 0
+
+        for item in modules_meta:
+            if not isinstance(item, dict):
+                continue
+            mod_name = str(item.get("name") or "").strip()
+            if not mod_name:
+                continue
+            if not item.get("approved", True):
+                results[mod_name] = {"status": "skipped", "reason": "not approved"}
+                continue
+
+            try:
+                res = self.execute_module(
+                    mod_name,
+                    {
+                        "client_id": client_id,
+                        "target": target_url,
+                        "base_url": target_url,
+                        "task": task or f"attack {target_url}",
+                    },
+                )
+                results[mod_name] = {
+                    **res,
+                    "evidence_summary": self._summarize_evidence(res),
+                }
+                if res.get("status") in ("error", "failed"):
+                    failed += 1
+                else:
+                    succeeded += 1
+            except Exception as exc:
+                failed += 1
+                results[mod_name] = {
+                    "status": "error",
+                    "module": mod_name,
+                    "error": str(exc),
+                }
+
+        summary = {
+            "status": "completed" if succeeded > 0 or not results else "partial_failure",
+            "target": target_url,
+            "client_id": client_id,
+            "modules_total": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }
+        self._record_event({
+            "event": "attack_target_completed",
+            "client_id": client_id,
+            "target": target_url,
+            "modules_total": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+        })
+        return summary
+
     def ask(self, task: str) -> str:
         task = task.strip()
         if not task:
