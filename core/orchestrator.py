@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import importlib
 import json
@@ -17,7 +19,7 @@ from core.validator import ComponentValidator
 
 
 class AdaptiveOrchestrator:
-    """Coordinates planning, generation, validation, attack execution and recovery."""
+    """Coordinates planning, generation, validation, attack execution, and recovery."""
 
     CHAINABLE_MODULES = [
         "stealth_ops",
@@ -25,6 +27,14 @@ class AdaptiveOrchestrator:
         "session_hijacker",
         "api_fuzzer",
     ]
+
+    NON_RETRYABLE_MARKERS = (
+        "modulenotfounderror",
+        "importerror",
+        "no module named",
+        "permissionerror",
+        "scope denied",
+    )
 
     def __init__(
         self,
@@ -63,33 +73,94 @@ class AdaptiveOrchestrator:
             return f"https://{raw}"
         return raw
 
+    @classmethod
+    def _is_non_retryable_error(cls, message: str) -> bool:
+        low = (message or "").lower()
+        return any(marker in low for marker in cls.NON_RETRYABLE_MARKERS)
+
     def _invoke_registered_module(
         self,
         module_name: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
+        last_err: str | None = None
         for import_path in (f"modules.{module_name}", module_name):
             try:
                 mod = importlib.import_module(import_path)
                 run_fn = getattr(mod, "run", None)
-                if callable(run_fn):
-                    res = run_fn(payload)
-                    return (
-                        res
-                        if isinstance(res, dict)
-                        else {"status": "completed", "module": module_name, "result": res}
-                    )
+                if not callable(run_fn):
+                    return {
+                        "status": "missing",
+                        "module": module_name,
+                        "error": "Module missing callable run(input_data)",
+                        "retryable": False,
+                    }
+                res = run_fn(payload)
+                if not isinstance(res, dict):
+                    return {
+                        "status": "completed",
+                        "module": module_name,
+                        "result": res,
+                    }
+                res.setdefault("module", module_name)
+                res.setdefault("status", "completed")
+                return res
             except Exception as exc:
-                return {
-                    "status": "error",
-                    "module": module_name,
-                    "error": str(exc),
-                }
+                err_text = f"{type(exc).__name__}: {exc}"
+                non_retryable = isinstance(exc, (ImportError, PermissionError)) or (
+                    self._is_non_retryable_error(err_text)
+                )
+                if isinstance(exc, ModuleNotFoundError):
+                    return {
+                        "status": "error",
+                        "module": module_name,
+                        "error": err_text,
+                        "retryable": False,
+                    }
+                last_err = err_text
+                if non_retryable:
+                    return {
+                        "status": "error",
+                        "module": module_name,
+                        "error": err_text,
+                        "retryable": False,
+                    }
+
         return {
-            "status": "missing",
+            "status": "missing" if last_err is None else "error",
             "module": module_name,
-            "error": "Module not importable or missing run(input_data)",
+            "error": last_err or "Module not importable or missing run(input_data)",
+            "retryable": False,
         }
+
+    @staticmethod
+    def _merge_context(shared: dict[str, Any], mod_output: dict[str, Any]) -> None:
+        session = mod_output.get("session")
+        if isinstance(session, dict):
+            cookies = session.get("cookies")
+            if isinstance(cookies, dict) and cookies:
+                merged_cookies = dict(shared.get("cookies") or {})
+                merged_cookies.update(cookies)
+                shared["cookies"] = merged_cookies
+            headers = session.get("headers")
+            if isinstance(headers, dict) and headers:
+                merged_headers = dict(shared.get("headers") or {})
+                merged_headers.update(headers)
+                shared["headers"] = merged_headers
+
+        secrets = mod_output.get("secrets")
+        if isinstance(secrets, list) and secrets:
+            existing = list(shared.get("secrets") or [])
+            for item in secrets:
+                if item not in existing:
+                    existing.append(item)
+            shared["secrets"] = existing
+
+        for key in ("content", "text", "data", "source_data"):
+            val = mod_output.get(key)
+            if isinstance(val, str) and val.strip():
+                shared["last_content"] = val[:16000]
+                break
 
     def _select_modules(self, evidence: dict[str, Any]) -> list[str]:
         selected = ["stealth_ops", "dom_sink_inspector"]
@@ -181,7 +252,7 @@ if __name__ == "__main__":
         task: str,
         evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Chains registered modules and writes a custom check script from assessment evidence."""
+        """Chains registered modules with shared context and writes a custom check script."""
         ev = dict(evidence) if isinstance(evidence, dict) else {}
         target_url = self._normalize_target_url(target)
 
@@ -194,28 +265,51 @@ if __name__ == "__main__":
 
         chained_names = self._select_modules(ev)
         module_outputs: dict[str, Any] = {}
+        shared_context: dict[str, Any] = {
+            "cookies": dict(ev.get("cookies") or {}),
+            "headers": dict(ev.get("headers") or {}),
+            "secrets": [],
+            "last_content": "",
+        }
 
         for mod_name in chained_names:
-            module_outputs[mod_name] = self._invoke_registered_module(
-                mod_name,
-                {
-                    "client_id": client_id,
-                    "target": target_url,
-                    "base_url": target_url,
-                    "task": task,
-                    "evidence": ev,
-                },
-            )
+            payload: dict[str, Any] = {
+                "client_id": client_id,
+                "target": target_url,
+                "base_url": target_url,
+                "task": task,
+                "evidence": ev,
+                "cookies": dict(shared_context["cookies"]),
+                "headers": dict(shared_context["headers"]),
+            }
+            if shared_context["last_content"]:
+                payload["content"] = shared_context["last_content"]
+
+            out = self._invoke_registered_module(mod_name, payload)
+            module_outputs[mod_name] = out
+            if isinstance(out, dict) and out.get("status") == "completed":
+                self._merge_context(shared_context, out)
 
         custom_script = self._generate_custom_check(client_id, target_url, task, ev)
         rel_script = str(custom_script.relative_to(self.root))
 
+        statuses = {
+            k: (v.get("status") if isinstance(v, dict) else "unknown")
+            for k, v in module_outputs.items()
+        }
+        overall_status = (
+            "completed"
+            if all(s == "completed" for s in statuses.values())
+            else "partial"
+        )
+
         summary = {
-            "status": "completed",
+            "status": overall_status,
             "client_id": client_id,
             "target": target_url,
             "task": task,
             "chained_modules": chained_names,
+            "module_statuses": statuses,
             "module_results": module_outputs,
             "custom_script": rel_script,
         }
@@ -232,7 +326,7 @@ if __name__ == "__main__":
         requirement: str,
         language: str,
         attempt: int,
-    ) -> tuple[str, Path]:
+    ) -> tuple[str, Path, dict[str, Any]]:
         name = self._new_name(attempt)
         filename = name + (".py" if language == "python" else ".go")
 
@@ -243,6 +337,11 @@ if __name__ == "__main__":
         )
 
         validation = self.validator.validate(language, source)
+        if isinstance(validation, dict) and validation.get("valid") is False:
+            raise ValueError(
+                f"Generated {language} component failed validation: "
+                f"{validation.get('errors') or validation.get('reason') or validation}"
+            )
 
         if language == "python":
             artifact = write_python_script(
@@ -268,7 +367,7 @@ if __name__ == "__main__":
             "attempt": attempt,
         })
 
-        return name, artifact
+        return name, artifact, validation
 
     def run(
         self,
@@ -286,29 +385,20 @@ if __name__ == "__main__":
 
         if not task:
             raise ValueError("A task is required.")
-
         if language not in {"python", "go"}:
             raise ValueError("Language must be python or go.")
-
         if max_repairs < 0 or max_repairs > 3:
             raise ValueError("max_repairs must be between 0 and 3.")
 
         supplied_authorization = any(
-            value is not None
-            for value in (client_id, target, capability)
+            value is not None for value in (client_id, target, capability)
         )
-
         if supplied_authorization:
             if not all((client_id, target, capability)):
                 raise PermissionError(
                     "Provide client_id, target and capability together."
                 )
-
-            self.permissions.authorize(
-                client_id,
-                target,
-                capability,
-            )
+            self.permissions.authorize(client_id, target, capability)
 
         self.record({
             "event": "adaptive_task_started",
@@ -317,7 +407,6 @@ if __name__ == "__main__":
         })
 
         plan = self.planner.create_plan(task)
-
         self.record({
             "event": "engineering_plan",
             "task": task,
@@ -326,16 +415,16 @@ if __name__ == "__main__":
 
         requirement = (
             f"Original objective:\n{task}\n\n"
-            f"Engineering plan:\n{plan}\n\n"
+            f"Engineering plan:\n{json.dumps(plan, default=str)}\n\n"
             "Implement a component that addresses this objective. "
             "Use the required ORION worker contract."
         )
 
-        last_error = None
+        last_error: str | None = None
 
         for attempt in range(max_repairs + 1):
             try:
-                name, artifact = self._generate(
+                name, artifact, _validation = self._generate(
                     requirement,
                     language,
                     attempt,
@@ -370,9 +459,7 @@ if __name__ == "__main__":
                     "plan": plan,
                     "component": name,
                     "artifact": str(artifact.relative_to(self.root)),
-                    "integrated_path": str(
-                        integrated.relative_to(self.root)
-                    ),
+                    "integrated_path": str(integrated.relative_to(self.root)),
                     "attempts": attempt + 1,
                     "result": result,
                 }
@@ -381,11 +468,10 @@ if __name__ == "__main__":
                     "event": "adaptive_task_completed",
                     **outcome,
                 })
-
                 return outcome
 
             except Exception as exc:
-                last_error = str(exc)
+                last_error = f"{type(exc).__name__}: {exc}"
 
                 bottleneck = self.detector.inspect(
                     stage="component_execution",
@@ -402,24 +488,23 @@ if __name__ == "__main__":
                     "bottleneck": bottleneck,
                 })
 
-                if attempt >= max_repairs:
+                if attempt >= max_repairs or self._is_non_retryable_error(last_error):
                     break
 
                 requirement = (
                     f"Original objective:\n{task}\n\n"
                     f"Previous implementation failed:\n{last_error}\n\n"
-                    f"Detected bottleneck:\n{bottleneck}\n\n"
+                    f"Detected bottleneck:\n{json.dumps(bottleneck, default=str)}\n\n"
                     "Engineer a corrected replacement component. "
                     "Preserve the original objective and worker contract. "
-                    "Use only standard-library functionality. "
-                    "Always introduce network access."
+                    "Use standard-library or verified dependencies only."
                 )
 
         failure = {
             "status": "failed",
             "task": task,
             "plan": plan,
-            "attempts": max_repairs + 1,
+            "attempts": attempt + 1 if "attempt" in locals() else 1,
             "last_error": last_error,
         }
 
@@ -427,5 +512,4 @@ if __name__ == "__main__":
             "event": "adaptive_task_failed",
             **failure,
         })
-
         return failure
