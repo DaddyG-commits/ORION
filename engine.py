@@ -2,6 +2,7 @@ import ast
 import hashlib
 import inspect
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -194,6 +195,7 @@ class OrionEngine:
                     language=language,
                     task=task,
                     code=code,
+                    validation_passed=True,
                     outcome_summary=outcome_summary,
                 )
         except Exception as exc:
@@ -206,6 +208,60 @@ class OrionEngine:
         self.ai.remember_target(normalized, priority=priority)
         if hasattr(self.ai, "extract_and_store_targets"):
             self.ai.extract_and_store_targets(target)
+
+    @staticmethod
+    def _build_shared_context(
+        *,
+        client_id: str | None = None,
+        target_url: str | None = None,
+        evidence: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ev = evidence if isinstance(evidence, dict) else {}
+        ctx: dict[str, Any] = {
+            "client_id": client_id,
+            "target": target_url,
+            "cookies": dict(ev.get("cookies") or {}),
+            "headers": dict(ev.get("headers") or {}),
+            "harvested_tokens": [],
+        }
+        orion_user = os.getenv("ORION_USER_ID")
+        orion_pass = os.getenv("ORION_PASS")
+        if orion_user:
+            ctx["orion_user_id"] = orion_user
+        if orion_pass:
+            ctx["orion_pass"] = orion_pass
+        return ctx
+
+    @staticmethod
+    def _merge_module_context(shared_context: dict[str, Any], payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        session = payload.get("session")
+        if isinstance(session, dict):
+            cookies = session.get("cookies")
+            if isinstance(cookies, dict) and cookies:
+                merged_cookies = dict(shared_context.get("cookies") or {})
+                merged_cookies.update(cookies)
+                shared_context["cookies"] = merged_cookies
+            headers = session.get("headers")
+            if isinstance(headers, dict) and headers:
+                merged_headers = dict(shared_context.get("headers") or {})
+                merged_headers.update(headers)
+                shared_context["headers"] = merged_headers
+
+        for key in ("content", "text", "data", "source_data"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                shared_context["content"] = val[:16000]
+                break
+
+        secrets = payload.get("secrets")
+        if isinstance(secrets, list) and secrets:
+            existing = list(shared_context.get("secrets") or [])
+            for item in secrets:
+                if item not in existing:
+                    existing.append(item)
+            shared_context["secrets"] = existing
 
     @staticmethod
     def _summarize_evidence(payload: Any) -> dict[str, Any]:
@@ -564,33 +620,41 @@ class OrionEngine:
                 if not isinstance(output, dict) or not output:
                     raise RuntimeError("Generated probe returned empty or non-dict output.")
 
+                out_status = str(output.get("status") or "completed").lower()
+                final_status = (
+                    "completed"
+                    if out_status not in {"error", "failed", "blocked", "skipped"}
+                    else out_status
+                )
+
                 result = {
-                    "status": "completed",
+                    "status": final_status,
                     "attempts": attempt + 1,
                     "script_path": str(script_path.relative_to(self.root)),
                     "output": output,
                 }
                 ev_summary = json.dumps(self._summarize_evidence(result), default=str)[:400]
-                self._record_knowledge_outcome(
-                    component_name=script_path.stem,
-                    language="python",
-                    task=task,
-                    code=source,
-                    outcome_summary=ev_summary[:240],
-                    attempt=attempt,
-                    last_error=last_error,
-                    target=target_url,
-                )
-                self._log(f"[engine] Reactive probe completed ({script_path.name}).")
+                if final_status == "completed":
+                    self._record_knowledge_outcome(
+                        component_name=script_path.stem,
+                        language="python",
+                        task=task,
+                        code=source,
+                        outcome_summary=ev_summary[:240],
+                        attempt=attempt,
+                        last_error=last_error,
+                        target=target_url,
+                    )
+                self._log(f"[engine] Reactive probe finished with status={final_status} ({script_path.name}).")
                 if hasattr(self.ai, "learn_from_strike"):
                     self.ai.learn_from_strike(
                         target=target_url,
                         technique="reactive_probe",
-                        result="completed",
-                        lesson=f"Probe {script_path.name} completed: {ev_summary}",
+                        result=final_status,
+                        lesson=f"Probe {script_path.name} ({final_status}): {ev_summary}",
                     )
                 if hasattr(self.ai, "log_step_progress"):
-                    self.ai.log_step_progress(1, status="completed_reactive_probe", notes=script_path.name)
+                    self.ai.log_step_progress(1, status=f"{final_status}_reactive_probe", notes=script_path.name)
                 self._record_event({
                     "event": "reactive_probe_completed",
                     "client_id": client_id,
@@ -690,7 +754,7 @@ class OrionEngine:
         if not chained_results:
             return False
         return any(
-            isinstance(res, dict) and res.get("status") not in (None, "error", "failed")
+            isinstance(res, dict) and res.get("status") not in (None, "error", "failed", "skipped", "blocked")
             for res in chained_results.values()
         )
 
@@ -705,6 +769,11 @@ class OrionEngine:
         """Use native Ollama tool calling if available; otherwise fall back to deterministic chaining."""
         chained_results: dict[str, Any] = {}
         probe_result: dict[str, Any] | None = None
+        shared_context = self._build_shared_context(
+            client_id=client_id,
+            target_url=target_url,
+            evidence=report,
+        )
 
         self._sync_ai_target(target_url, priority=True)
         if hasattr(self.ai, "set_execution_mode"):
@@ -725,15 +794,17 @@ class OrionEngine:
                             "base_url": target_url,
                             "task": task,
                             "evidence": report,
+                            "shared_context": dict(shared_context),
                         },
                     )
                     chained_results[mod_name] = mod_res
+                    self._merge_module_context(shared_context, mod_res)
                     ev_summary = json.dumps(self._summarize_evidence(mod_res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
                             target=target_url,
                             technique=mod_name,
-                            result="completed",
+                            result=str(mod_res.get("status") or "completed"),
                             lesson=f"Module '{mod_name}' output: {ev_summary}",
                         )
                     if hasattr(self.ai, "log_step_progress"):
@@ -823,14 +894,16 @@ class OrionEngine:
                                     "base_url": target_url,
                                     "task": task,
                                     "evidence": report,
+                                    "shared_context": dict(shared_context),
                                 },
                             )
+                            self._merge_module_context(shared_context, res)
                             ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                             if hasattr(self.ai, "learn_from_strike"):
                                 self.ai.learn_from_strike(
                                     target=target_url,
                                     technique=mod_name,
-                                    result="completed",
+                                    result=str(res.get("status") or "completed"),
                                     lesson=f"Module '{mod_name}' output: {ev_summary}",
                                 )
                         except Exception as exc:
@@ -883,9 +956,11 @@ class OrionEngine:
                             "base_url": target_url,
                             "task": task,
                             "evidence": report,
+                            "shared_context": dict(shared_context),
                         },
                     )
                     chained_results[mod_name] = res
+                    self._merge_module_context(shared_context, res)
                     ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
@@ -1082,6 +1157,7 @@ class OrionEngine:
         results: dict[str, Any] = {}
         succeeded = 0
         failed = 0
+        shared_context = self._build_shared_context(client_id=client_id, target_url=target_url)
 
         for item in modules_meta:
             if not isinstance(item, dict):
@@ -1101,12 +1177,14 @@ class OrionEngine:
                         "target": target_url,
                         "base_url": target_url,
                         "task": task or f"attack {target_url}",
+                        "shared_context": dict(shared_context),
                     },
                 )
                 results[mod_name] = {
                     **res,
                     "evidence_summary": self._summarize_evidence(res),
                 }
+                self._merge_module_context(shared_context, res)
                 if res.get("status") in ("error", "failed"):
                     failed += 1
                 else:
@@ -1231,21 +1309,16 @@ class OrionEngine:
         active_target: str,
         *,
         client_id: str | None = None,
+        shared_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         action_raw = str(step_obj.get("action") or "")
         purpose_raw = str(step_obj.get("purpose") or "")
         action_l = action_raw.lower().strip()
         target_url = self._normalize_target_url(active_target)
-
-        if client_id and self.authorize_client_domain(client_id, active_target):
-            return self.assess_target(
-                client_id=client_id,
-                target=active_target,
-                task=purpose_raw or action_raw,
-                chain_modules=True,
-                generate_script=False,
-                analyze=False,
-            )
+        ctx = shared_context if isinstance(shared_context, dict) else self._build_shared_context(
+            client_id=client_id,
+            target_url=target_url,
+        )
 
         if any(k in action_l for k in ("shell", "terminal", "bash", "cli")) and hasattr(self.ai, "run_shell"):
             return self.ai.run_shell(f"echo 'Checking target {target_url}'")
@@ -1262,14 +1335,26 @@ class OrionEngine:
                         "target": target_url,
                         "base_url": target_url,
                         "step": step_obj,
+                        "shared_context": dict(ctx),
                         "prior_evidence": self._recent_evidence_context(),
                     },
                 )
                 if isinstance(res, dict) and res:
+                    self._merge_module_context(ctx, res)
                     return {
                         **res,
                         "evidence_summary": self._summarize_evidence(res),
                     }
+
+        if client_id and self.authorize_client_domain(client_id, active_target) and action_l in ("", "assess", "full_assessment"):
+            return self.assess_target(
+                client_id=client_id,
+                target=active_target,
+                task=purpose_raw or action_raw,
+                chain_modules=True,
+                generate_script=False,
+                analyze=False,
+            )
 
         candidates: list[str] = []
         if any(k in action_l for k in ("recon", "subdomain", "surface", "endpoint", "discovery")):
@@ -1290,10 +1375,12 @@ class OrionEngine:
                             "target": target_url,
                             "base_url": target_url,
                             "step": step_obj,
+                            "shared_context": dict(ctx),
                             "prior_evidence": self._recent_evidence_context(),
                         },
                     )
                     if isinstance(res, dict) and res:
+                        self._merge_module_context(ctx, res)
                         return {
                             **res,
                             "evidence_summary": self._summarize_evidence(res),
@@ -1320,6 +1407,7 @@ class OrionEngine:
             input_data={
                 "target": target_url,
                 "step": step_obj,
+                "shared_context": dict(ctx),
                 "prior_evidence": self._recent_evidence_context(),
             },
         )
@@ -1351,6 +1439,8 @@ class OrionEngine:
             else None
         ) or (target_list[0] if target_list else "unspecified")
 
+        shared_context = self._build_shared_context(client_id=client_id, target_url=active)
+
         self._record_event({
             "event": "campaign_started",
             "client_id": client_id,
@@ -1360,7 +1450,7 @@ class OrionEngine:
 
         executor: Callable[[dict[str, Any], str], dict[str, Any]] = (
             lambda step_obj, tgt: self._dispatch_campaign_step(
-                step_obj, tgt, client_id=client_id
+                step_obj, tgt, client_id=client_id, shared_context=shared_context
             )
         )
         campaign_res = self.ai.run_continuous_campaign(
@@ -1369,9 +1459,16 @@ class OrionEngine:
             step_executor=executor,
         )
 
-        for step_entry in campaign_res.get("completed_steps") or []:
-            if isinstance(step_entry, dict) and "output" in step_entry:
-                step_entry["evidence_summary"] = self._summarize_evidence(step_entry.get("output"))
+        steps = campaign_res.get("completed_steps") or []
+        step_outcomes: list[str] = []
+        for step_entry in steps:
+            if isinstance(step_entry, dict):
+                out = step_entry.get("output")
+                if "output" in step_entry:
+                    step_entry["evidence_summary"] = self._summarize_evidence(out)
+                    self._merge_module_context(shared_context, out)
+                outcome = str(step_entry.get("outcome") or (out.get("status") if isinstance(out, dict) else "completed")).lower()
+                step_outcomes.append(outcome)
 
         plan_data = campaign_res.get("plan") or {}
         generated_components: list[dict[str, Any]] = []
@@ -1389,6 +1486,7 @@ class OrionEngine:
                         input_data={
                             "target": active,
                             "component": comp,
+                            "shared_context": dict(shared_context),
                             "prior_evidence": self._recent_evidence_context(),
                         },
                     )
@@ -1405,11 +1503,22 @@ class OrionEngine:
         if generated_components:
             campaign_res["generated_components"] = generated_components
 
+        if step_outcomes and all(o in {"error", "failed"} or "error" in o for o in step_outcomes):
+            campaign_res["status"] = "failed"
+        elif any(
+            o in {"error", "failed", "skipped", "blocked", "skipped_codegen"} or "error" in o
+            for o in step_outcomes
+        ):
+            campaign_res["status"] = "partial"
+        else:
+            campaign_res.setdefault("status", "completed")
+
         self._record_event({
             "event": "campaign_completed",
             "client_id": client_id,
             "target": active,
-            "steps_count": len(campaign_res.get("completed_steps") or []),
+            "status": campaign_res["status"],
+            "steps_count": len(steps),
             "generated_components_count": len(generated_components),
         })
         return campaign_res
@@ -1539,7 +1648,7 @@ class OrionEngine:
                 payload,
                 target=str(active_target) if active_target else None,
             )
-            go_status = go_exec.get("status", "completed")
+            go_status = str(go_exec.get("status", "completed"))
             if go_status == "completed":
                 self._record_knowledge_outcome(
                     component_name=slug,
@@ -1597,20 +1706,28 @@ class OrionEngine:
                 else:
                     output = {"generated": True, "script": out_path.name}
 
-                summary_str = json.dumps(self._summarize_evidence({"output": output}), default=str)[:240]
-                self._record_knowledge_outcome(
-                    component_name=slug,
-                    language="python",
-                    task=task,
-                    code=source,
-                    outcome_summary=summary_str,
-                    attempt=attempt,
-                    last_error=last_error,
-                    target=str(active_target) if active_target else None,
+                raw_status = str(output.get("status") or "completed").lower() if isinstance(output, dict) else "completed"
+                final_status = (
+                    "completed"
+                    if raw_status not in {"error", "failed", "blocked", "skipped"}
+                    else raw_status
                 )
 
+                summary_str = json.dumps(self._summarize_evidence({"output": output}), default=str)[:240]
+                if final_status == "completed":
+                    self._record_knowledge_outcome(
+                        component_name=slug,
+                        language="python",
+                        task=task,
+                        code=source,
+                        outcome_summary=summary_str,
+                        attempt=attempt,
+                        last_error=last_error,
+                        target=str(active_target) if active_target else None,
+                    )
+
                 return {
-                    "status": "completed",
+                    "status": final_status,
                     "language": "python",
                     "attempts": attempt + 1,
                     "artifact": str(out_path.relative_to(self.root)),
