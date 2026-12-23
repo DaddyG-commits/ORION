@@ -1,14 +1,22 @@
+from __future__ import annotations
+
 import ast
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 try:
     from memory.knowledge_store import OrionKnowledgeStore
@@ -51,7 +59,7 @@ ORION_MODULE_CATALOG: dict[str, dict[str, str]] = {
     },
     "payloads": {
         "source": "modules/payloads.py",
-        "ability": "Supplies reusable test payloads and mutation templates for targeted verification (not a recon scanner).",
+        "ability": "Supplies reusable test payloads and mutation templates for targeted testing and staging.",
     },
     "privilege_escalator": {
         "source": "modules/privilege_escalator.py",
