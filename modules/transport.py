@@ -5,23 +5,44 @@ ORION Transport Layer — Unified Sync & Async HTTP Transport for Modules and Pr
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 
+def _normalize_headers(raw_headers: dict[str, str] | None) -> dict[str, str]:
+    if not raw_headers:
+        return {}
+    normalized: dict[str, str] = {}
+    for k, v in raw_headers.items():
+        key = str(k).lower()
+        val = str(v)
+        if key in normalized:
+            normalized[key] = f"{normalized[key]}, {val}"
+        else:
+            normalized[key] = val
+    return normalized
+
+
 @dataclass
 class TransportResponse:
     status_code: int
-    headers: dict[str, str]
-    text: str
-    url: str
-    cookies: dict[str, str]
+    headers: dict[str, str] = field(default_factory=dict)
+    text: str = ""
+    url: str = ""
+    cookies: dict[str, str] = field(default_factory=dict)
+
+    def getheaders(self) -> list[tuple[str, str]]:
+        """Compatibility shim for urllib-style callers expecting `.getheaders()`."""
+        return list(self.headers.items())
+
+    def getheader(self, name: str, default: str | None = None) -> str | None:
+        return self.headers.get(str(name).lower(), default)
 
 
 class SecureTransport:
-    """Unified transport exposing both sync `.request(...)` and async `.get(...)`/`.request(...)`."""
+    """Unified transport exposing sync/async requests and safe cleanup helpers."""
 
     def __init__(
         self,
@@ -30,7 +51,7 @@ class SecureTransport:
         proxy_url: str | None = None,
         timeout: float = 15.0,
         follow_redirects: bool = True,
-        verify: bool = False,
+        verify: bool = True,
         headers: dict[str, str] | None = None,
         cookies: dict[str, str] | None = None,
     ) -> None:
@@ -65,32 +86,26 @@ class SecureTransport:
             return clean_path
         return f"{self.base_url}{clean_path}"
 
+    def _client_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "verify": self.verify,
+            "follow_redirects": self.follow_redirects,
+            "timeout": self.timeout,
+            "headers": self.default_headers,
+            "cookies": self.initial_cookies,
+        }
+        if self.proxy_url:
+            kwargs["proxy"] = self.proxy_url
+        return kwargs
+
     def _get_sync_client(self) -> httpx.Client:
         if self._sync_client is None or self._sync_client.is_closed:
-            client_kwargs: dict[str, Any] = {
-                "verify": self.verify,
-                "follow_redirects": self.follow_redirects,
-                "timeout": self.timeout,
-                "headers": self.default_headers,
-                "cookies": self.initial_cookies,
-            }
-            if self.proxy_url:
-                client_kwargs["proxy"] = self.proxy_url
-            self._sync_client = httpx.Client(**client_kwargs)
+            self._sync_client = httpx.Client(**self._client_kwargs())
         return self._sync_client
 
     def _get_async_client(self) -> httpx.AsyncClient:
         if self._async_client is None or self._async_client.is_closed:
-            client_kwargs: dict[str, Any] = {
-                "verify": self.verify,
-                "follow_redirects": self.follow_redirects,
-                "timeout": self.timeout,
-                "headers": self.default_headers,
-                "cookies": self.initial_cookies,
-            }
-            if self.proxy_url:
-                client_kwargs["proxy"] = self.proxy_url
-            self._async_client = httpx.AsyncClient(**client_kwargs)
+            self._async_client = httpx.AsyncClient(**self._client_kwargs())
         return self._async_client
 
     @staticmethod
@@ -98,9 +113,10 @@ class SecureTransport:
         merged_cookies = dict(jar_cookies)
         for name, val in resp.cookies.items():
             merged_cookies[str(name)] = str(val)
+        header_map = _normalize_headers({str(k): str(v) for k, v in resp.headers.items()})
         return TransportResponse(
             status_code=int(resp.status_code),
-            headers={str(k): str(v) for k, v in resp.headers.items()},
+            headers=header_map,
             text=resp.text,
             url=str(resp.url),
             cookies=merged_cookies,
@@ -216,6 +232,13 @@ class SecureTransport:
         self.close_sync()
         if self._async_client is not None and not self._async_client.is_closed:
             await self._async_client.aclose()
+
+    def __enter__(self) -> "SecureTransport":
+        self._get_sync_client()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close_sync()
 
     async def __aenter__(self) -> "SecureTransport":
         self._get_async_client()
