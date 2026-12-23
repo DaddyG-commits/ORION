@@ -1,5 +1,6 @@
 import json
 import re
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.markup import escape
@@ -26,11 +27,22 @@ BANNER = r"""
 BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\^\[\[[0-9;?]*[a-zA-Z~]?")
+_HOST_RE = re.compile(r"^(?:https?://)?[A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|localhost)(?::\d+)?(?:/.*)?$")
 
 
 def _clean_terminal_input(raw: str) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", raw or "")
     return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
+def _is_valid_target(target: str) -> bool:
+    t = (target or "").strip()
+    if not t or "<" in t or ">" in t:
+        return False
+    if not _HOST_RE.match(t):
+        return False
+    parsed = urlparse(t if "://" in t else f"https://{t}")
+    return bool(parsed.hostname)
 
 
 def _active_target(engine: OrionEngine) -> str:
@@ -78,7 +90,7 @@ def show_header(engine: OrionEngine) -> None:
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI engineering \n"
-            f"Developer: [cyan]{escape(str('DaddyG'))}[/cyan] | "
+            f"Developer: [cyan]{escape('DaddyG')}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
             f"Target: [yellow]{escape(active_target)}[/yellow]",
             border_style="cyan",
@@ -177,7 +189,7 @@ def _execute_campaign_workflow(engine: OrionEngine, task: str, targets: list[str
 
 
 def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]) -> None:
-    """Automatically advance from target capture -> Phase 1 planning -> Phase 2 execution."""
+    """Advance from target capture -> Phase 1 planning -> Phase 2 execution."""
     active = _active_target(engine)
     _show_target_bar(engine, "Phase 1/2: Attack Surface & Planning")
 
@@ -252,6 +264,21 @@ def handle(engine: OrionEngine, command: str) -> bool:
                 border_style="magenta",
             )
         )
+        return True
+
+    if action == "attack":
+        if len(parts) < 2 or not _is_valid_target(parts[1]):
+            console.print("[yellow]Usage: attack <domain_or_url> (e.g. attack example.com)[/yellow]")
+            return True
+
+        target = parts[1].strip()
+        if hasattr(engine, "_sync_ai_target"):
+            engine._sync_ai_target(target, priority=True)
+        elif hasattr(engine.ai, "remember_target"):
+            engine.ai.remember_target(target, priority=True)
+
+        task = f"attack {target}"
+        _run_auto_target_pipeline(engine, task, [target])
         return True
 
     if action == "campaign":
@@ -346,8 +373,8 @@ def handle(engine: OrionEngine, command: str) -> bool:
                 raise ValueError("JSON input for exec must be a JSON object.")
             input_data = parsed
 
-        if hasattr(engine.ai, "extract_and_store_targets"):
-            engine.ai.extract_and_store_targets(input_data)
+        if input_data and hasattr(engine.ai, "extract_and_store_targets"):
+            engine.ai.extract_and_store_targets(json.dumps(input_data, default=str))
         _show_target_bar(engine, f"Exec: {module_name}")
 
         output = engine.execute_module(module_name, input_data)
@@ -425,6 +452,9 @@ def handle(engine: OrionEngine, command: str) -> bool:
         client_id = parts[1]
         target = parts[2]
         task = parts[3].strip()
+        if not _is_valid_target(target):
+            console.print("[yellow]Invalid target host/URL for assess.[/yellow]")
+            return True
 
         if hasattr(engine.ai, "remember_target"):
             engine.ai.remember_target(target, priority=True)
@@ -506,29 +536,11 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "ask":
         task = clean_cmd[len(parts[0]):].strip()
-
         if not task:
             console.print("[yellow]Usage: ask <task>[/yellow]")
             return True
-
-        detected_targets = (
-            engine.ai.extract_and_store_targets(task)
-            if hasattr(engine.ai, "extract_and_store_targets")
-            else []
-        )
-        if detected_targets:
-            _run_auto_target_pipeline(engine, task, detected_targets)
-            return True
     else:
         task = clean_cmd
-        detected_targets = (
-            engine.ai.extract_and_store_targets(task)
-            if hasattr(engine.ai, "extract_and_store_targets")
-            else []
-        )
-        if detected_targets:
-            _run_auto_target_pipeline(engine, task, detected_targets)
-            return True
 
     response = engine.ask(task)
 
