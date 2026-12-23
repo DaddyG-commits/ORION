@@ -45,6 +45,17 @@ def _is_valid_target(target: str) -> bool:
     return bool(parsed.hostname)
 
 
+def _status_style(status: str | None) -> str:
+    low = (status or "unknown").strip().lower()
+    if low == "completed":
+        return "green"
+    if low in {"partial", "skipped", "blocked", "adapted", "info"}:
+        return "yellow"
+    if low in {"failed", "error"} or "error" in low:
+        return "red"
+    return "cyan"
+
+
 def _active_target(engine: OrionEngine) -> str:
     mem = getattr(engine.ai, "memory", {}) or {}
     return str(mem.get("active_target") or "none")
@@ -52,7 +63,8 @@ def _active_target(engine: OrionEngine) -> str:
 
 def _show_target_bar(engine: OrionEngine, phase_label: str | None = None) -> None:
     target = _active_target(engine)
-    suffix = f" | Phase: [bold cyan]{escape(phase_label)}[/bold cyan]" if phase_label else ""
+    style = _status_style(phase_label)
+    suffix = f" | Phase: [bold {style}]{escape(phase_label)}[/bold {style}]" if phase_label else ""
     console.print(
         f"[bold yellow][Target: {escape(target)}][/bold yellow]{suffix}",
         highlight=False,
@@ -133,8 +145,8 @@ def show_help() -> None:
 
 
 def display_result(result: dict) -> None:
-    status = result.get("status", "unknown")
-    color = "green" if status == "completed" else "red"
+    status = str(result.get("status", "unknown"))
+    color = _status_style(status)
 
     console.print(
         Panel(
@@ -150,12 +162,14 @@ def _render_campaign_summary(campaign_res: dict) -> None:
     if steps:
         table = Table(title="Campaign Step Evidence")
         table.add_column("Action", style="cyan")
-        table.add_column("Outcome", style="green")
+        table.add_column("Outcome")
         table.add_column("Evidence / Output")
 
         for st in steps:
             if not isinstance(st, dict):
                 continue
+            outcome = str(st.get("outcome") or "")
+            style = _status_style(outcome)
             ev = st.get("evidence_summary")
             ev_text = (
                 json.dumps(ev, ensure_ascii=False, default=str)
@@ -164,7 +178,7 @@ def _render_campaign_summary(campaign_res: dict) -> None:
             )
             table.add_row(
                 str(st.get("action") or ""),
-                str(st.get("outcome") or ""),
+                f"[{style}]{escape(outcome)}[/{style}]",
                 ev_text[:240],
             )
         console.print(table)
@@ -206,12 +220,16 @@ def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]
     campaign_res = _execute_campaign_workflow(engine, task, targets)
     _render_campaign_summary(campaign_res)
 
-    _show_target_bar(engine, "Completed")
+    res_status = str(campaign_res.get("status") or "completed")
+    phase_label = "Completed" if res_status.lower() == "completed" else res_status.capitalize()
+    border = _status_style(res_status)
+
+    _show_target_bar(engine, phase_label)
     console.print(
         Panel(
             json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
             title=f"Phase 2 Campaign Execution • Target: {escape(_active_target(engine))}",
-            border_style="green",
+            border_style=border,
         )
     )
 
@@ -296,12 +314,14 @@ def handle(engine: OrionEngine, command: str) -> bool:
         campaign_res = _execute_campaign_workflow(engine, task, detected_targets)
         _render_campaign_summary(campaign_res)
 
+        res_status = str(campaign_res.get("status") or "completed")
+        border = _status_style(res_status)
         _show_target_bar(engine)
         console.print(
             Panel(
                 json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
                 title=f"Continuous Campaign Result • Target: {escape(_active_target(engine))}",
-                border_style="green",
+                border_style=border,
             )
         )
         return True
@@ -378,11 +398,12 @@ def handle(engine: OrionEngine, command: str) -> bool:
         _show_target_bar(engine, f"Exec: {module_name}")
 
         output = engine.execute_module(module_name, input_data)
+        out_status = output.get("status") if isinstance(output, dict) else "completed"
         console.print(
             Panel(
                 json.dumps(output, indent=2, ensure_ascii=False, default=str),
                 title=f"Module Output: {module_name} • Target: {escape(_active_target(engine))}",
-                border_style="green",
+                border_style=_status_style(str(out_status)),
             )
         )
         return True
