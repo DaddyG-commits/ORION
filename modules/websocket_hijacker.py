@@ -12,12 +12,37 @@ import sys
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-import websockets
+try:
+    import websockets
+except ImportError:
+    websockets = None  # type: ignore[assignment]
 
-from modules.behavioral_mimic import apply_behavioral_jitter, get_randomized_hints
-from modules.loot_logger import save_session_loot
-from modules.telegram_notifier import send_telegram_alert
-from modules.telemetry import stream_proof
+try:
+    from modules.behavioral_mimic import apply_behavioral_jitter, get_randomized_hints
+except ImportError:
+    def apply_behavioral_jitter() -> None:
+        return None
+
+    def get_randomized_hints() -> dict[str, str]:
+        return {}
+
+try:
+    from modules.loot_logger import save_session_loot
+except ImportError:
+    def save_session_loot(*args: Any, **kwargs: Any) -> None:
+        return None
+
+try:
+    from modules.telegram_notifier import send_telegram_alert
+except ImportError:
+    async def send_telegram_alert(*args: Any, **kwargs: Any) -> None:
+        return None
+
+try:
+    from modules.telemetry import stream_proof
+except ImportError:
+    def stream_proof(*args: Any, **kwargs: Any) -> None:
+        return None
 
 COLORS = {
     "RED": "\033[91m",
@@ -80,6 +105,9 @@ def broadcast_tg_alert_sync(loot_type, details):
 
 
 def _connect_ws(ws_uri: str, headers: dict):
+    if websockets is None:
+        raise RuntimeError("missing_dependency:websockets")
+
     ssl_ctx = None
     if ws_uri.startswith("wss://"):
         ssl_ctx = ssl.create_default_context()
@@ -100,6 +128,10 @@ def _connect_ws(ws_uri: str, headers: dict):
 
 
 async def audit_websocket(target_ws_url, auth_cookie=None, custom_payloads=None):
+    if websockets is None:
+        terminal(f"{COLORS['YELLOW']}[-] Skipping WebSocket audit: optional dependency 'websockets' is not installed.{COLORS['RESET']}")
+        return []
+
     try:
         ws_uri = normalize_ws_uri(target_ws_url)
     except ValueError as exc:
@@ -199,6 +231,18 @@ def _run_coro_sync(coro):
     return asyncio.run(coro)
 
 
+def _extract_cookie_header(payload: dict[str, Any]) -> str | None:
+    direct = payload.get("auth_cookie") or payload.get("cookie")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    shared = payload.get("shared_context")
+    if isinstance(shared, dict):
+        cookies = shared.get("cookies")
+        if isinstance(cookies, dict) and cookies:
+            return "; ".join(f"{k}={v}" for k, v in cookies.items())
+    return None
+
+
 def run(input_data: dict[str, Any]) -> dict[str, Any]:
     """ORION worker entry point for websocket_hijacker."""
     payload = input_data if isinstance(input_data, dict) else {}
@@ -217,7 +261,16 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
             "reason": "No 'target', 'ws_url', or 'url' provided in input_data.",
         }
 
-    auth_cookie = payload.get("auth_cookie") or payload.get("cookie")
+    if websockets is None:
+        return {
+            "status": "skipped",
+            "module": "websocket_hijacker",
+            "target": target,
+            "reason": "missing_dependency:websockets",
+            "retryable": False,
+        }
+
+    auth_cookie = _extract_cookie_header(payload)
     custom_payloads = payload.get("payloads") or payload.get("custom_payloads")
     if isinstance(custom_payloads, list):
         custom_payloads = [
