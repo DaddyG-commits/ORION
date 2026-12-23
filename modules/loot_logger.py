@@ -28,10 +28,16 @@ CHALLENGE_PATTERNS = [
 ]
 _CHALLENGE_RE = re.compile("|".join(CHALLENGE_PATTERNS), re.IGNORECASE)
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 _background_tasks: set[asyncio.Task] = set()
 
 
-def should_persist_loot(finding_type: str, status: int, body: str, extra_loot: dict = None) -> tuple[bool, str]:
+def should_persist_loot(
+    finding_type: str,
+    status: int,
+    body: str,
+    extra_loot: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     """Filters out challenge pages and non-actionable responses before disk/alert writes."""
     if status in (401, 403, 404, 405, 406, 429, 502, 503):
         return False, f"HTTP {status}"
@@ -53,14 +59,14 @@ def should_persist_loot(finding_type: str, status: int, body: str, extra_loot: d
     return True, ""
 
 
-async def _send_alert_with_timeout(loot_type: str, details: dict) -> None:
+async def _send_alert_with_timeout(loot_type: str, details: dict[str, Any]) -> None:
     try:
         await asyncio.wait_for(send_telegram_alert(loot_type, details), timeout=8)
     except Exception:
         pass
 
 
-def broadcast_tg_alert_sync(loot_type, details):
+def broadcast_tg_alert_sync(loot_type: str, details: dict[str, Any]) -> None:
     """Non-blockingly fires alerts from synchronous logger functions."""
     try:
         loop = asyncio.get_running_loop()
@@ -76,9 +82,18 @@ def broadcast_tg_alert_sync(loot_type, details):
 
 
 def _sanitize_segment(raw: str, fallback: str) -> str:
-    cleaned = str(raw or "").replace("https://", "").replace("http://", "").replace("..", "")
+    cleaned = _SCHEME_RE.sub("", str(raw or "")).replace("..", "")
     cleaned = _SAFE_NAME_RE.sub("_", cleaned).strip("._")
-    return (cleaned[:80] or fallback)
+    return cleaned[:80] or fallback
+
+
+def _coerce_status(raw_status: Any, default: int = 200) -> int:
+    if isinstance(raw_status, bool):
+        return default
+    try:
+        return int(raw_status)
+    except (TypeError, ValueError):
+        return default
 
 
 def save_session_loot(
@@ -86,11 +101,12 @@ def save_session_loot(
     endpoint: str,
     finding_type: str,
     status: int,
-    headers: dict,
+    headers: dict[str, Any] | None,
     body: str,
-    extra_loot: dict = None,
-):
-    allowed, reason = should_persist_loot(finding_type, status, body, extra_loot)
+    extra_loot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    status_code = _coerce_status(status, default=200)
+    allowed, reason = should_persist_loot(finding_type, status_code, body, extra_loot)
     if not allowed:
         print(
             f"\033[93m[~] Skipped artifact persistence [{finding_type}] on {endpoint}: {reason}\033[0m",
@@ -120,20 +136,31 @@ def save_session_loot(
     with open(html_filename, "w", encoding="utf-8") as f:
         f.write(f"<!-- TARGET: {target} -->\n")
         f.write(f"<!-- ENDPOINT: {endpoint} -->\n")
-        f.write(f"<!-- FINDING: {finding_type} (HTTP {status}) -->\n")
+        f.write(f"<!-- FINDING: {finding_type} (HTTP {status_code}) -->\n")
         f.write(f"<!-- INTEGRITY_HASH_SHA256: {loot_hash} -->\n")
         f.write(f"<!-- TIMESTAMP: {timestamp} -->\n\n")
         f.write(body_content)
+
+    normalized_headers = (
+        {str(k): str(v) for k, v in headers.items()}
+        if isinstance(headers, dict)
+        else {}
+    )
+    clean_extra = (
+        {k: v for k, v in extra_loot.items() if k not in {"body", "headers"}}
+        if isinstance(extra_loot, dict)
+        else {}
+    )
 
     json_filename = f"{base_filename}_metadata.json"
     loot_payload = {
         "target": target,
         "endpoint": endpoint,
         "finding_type": finding_type,
-        "status": status,
-        "headers": dict(headers) if isinstance(headers, dict) else {},
+        "status": status_code,
+        "headers": normalized_headers,
         "integrity_hash": loot_hash,
-        "extra_loot": extra_loot if isinstance(extra_loot, dict) else {},
+        "extra_loot": clean_extra,
         "timestamp": timestamp,
         "saved_files": [html_filename, json_filename],
     }
@@ -161,18 +188,21 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
             "reason": "No 'target' or 'body' provided in input_data.",
         }
 
+    explicit_extra = payload.get("extra_loot") if isinstance(payload.get("extra_loot"), dict) else {}
     saved = save_session_loot(
         target=target or "target",
         endpoint=str(payload.get("endpoint") or "orion_exec"),
         finding_type=str(payload.get("finding_type") or "ORION_ARTIFACT"),
-        status=int(payload.get("status") or 200),
+        status=_coerce_status(payload.get("status"), default=200),
         headers=payload.get("headers") if isinstance(payload.get("headers"), dict) else {},
         body=body if isinstance(body, str) else json.dumps(body, default=str),
-        extra_loot=payload.get("extra_loot") if isinstance(payload.get("extra_loot"), dict) else payload,
+        extra_loot=explicit_extra,
     )
     return {
         "status": "completed",
         "module": "loot_logger",
         "persisted": saved is not None,
+        "saved_files": saved["saved_files"] if saved else [],
+        "integrity_hash": saved["integrity_hash"] if saved else None,
         "record": saved,
     }
