@@ -77,7 +77,7 @@ def show_header(engine: OrionEngine) -> None:
     active_target = _active_target(engine)
     console.print(
         Panel(
-            "[bold green]ORION[/bold green] • adaptive local AI engineering(Red Team)\n"
+            "[bold green]ORION[/bold green] • adaptive local AI engineering \n"
             f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
             f"Target: [yellow]{escape(active_target)}[/yellow]",
@@ -110,6 +110,7 @@ def show_help() -> None:
     table.add_row("memory", "Show stored targets, strikes, and learned lessons")
     table.add_row("modules", "List registered components")
     table.add_row("scan", "Discover local Python modules")
+    table.add_row("attack <target>", "Execute all available modules/ against a given target")
     table.add_row("sync", "Auto-register and approve modules in modules/")
     table.add_row("rollback <component>", "Roll back an integrated component")
     table.add_row("status", "Display system status")
