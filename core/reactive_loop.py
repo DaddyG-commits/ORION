@@ -6,6 +6,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+_NON_RETRYABLE_MARKERS = (
+    "permissionerror",
+    "scope denied",
+    "unauthorized",
+)
+
 
 def _build_digest(
     target_url: str,
@@ -41,6 +47,13 @@ def _rel_or_str(path: Path, root: Path) -> str:
         return str(path.resolve())
 
 
+def _is_non_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in msg for marker in _NON_RETRYABLE_MARKERS)
+
+
 def run_reactive_probe_with_repair(
     engine: Any,
     client_id: str,
@@ -63,8 +76,10 @@ def run_reactive_probe_with_repair(
 
     digest = _build_digest(target_url, task, report, chained)
     error_feedback = ""
+    attempts_used = 0
 
     for attempt in range(max_repairs + 1):
+        attempts_used = attempt + 1
         prompt = (
             f"Target: {target_url}\n"
             f"Client: {client_id}\n"
@@ -87,9 +102,15 @@ def run_reactive_probe_with_repair(
             if not isinstance(code, str) or not code.strip():
                 raise RuntimeError("Generated probe source is empty.")
 
-            ast.parse(code)
-            script_path.write_text(code, encoding="utf-8")
+            tree = ast.parse(code)
+            has_run = any(
+                isinstance(node, ast.FunctionDef) and node.name == "run"
+                for node in tree.body
+            )
+            if not has_run:
+                raise RuntimeError("Generated probe must define top-level run(input_data).")
 
+            compiled = compile(tree, str(script_path), "exec")
             ns: dict[str, Any] = {}
             if hasattr(engine, "_intercept_exec"):
                 engine._intercept_exec(
@@ -98,10 +119,10 @@ def run_reactive_probe_with_repair(
                     ns,
                     client_id=client_id,
                     target=target_url,
-                    metadata={"attempt": attempt + 1, "role": "reactive_probe"},
+                    metadata={"attempt": attempts_used, "role": "reactive_probe"},
                 )
             else:
-                exec(compile(code, str(script_path), "exec"), ns)
+                exec(compiled, ns)
 
             runner = ns.get("run")
             if not callable(runner):
@@ -115,18 +136,34 @@ def run_reactive_probe_with_repair(
             if not isinstance(safe_output, dict) or not safe_output:
                 raise RuntimeError("Serialized probe output is empty.")
 
+            script_path.write_text(code, encoding="utf-8")
+            reported_status = str(safe_output.get("status") or "completed").lower()
+            final_status = (
+                "completed"
+                if reported_status not in {"error", "failed", "blocked", "skipped"}
+                else reported_status
+            )
+
             return {
-                "status": "completed",
-                "attempts": attempt + 1,
+                "status": final_status,
+                "attempts": attempts_used,
                 "script_path": _rel_or_str(script_path, root_path),
                 "output": safe_output,
             }
         except Exception as exc:
-            error_feedback = str(exc)
+            error_feedback = f"{type(exc).__name__}: {exc}"
+            if _is_non_retryable(exc):
+                break
+
+    if script_path.exists():
+        try:
+            script_path.unlink()
+        except OSError:
+            pass
 
     return {
         "status": "failed",
-        "attempts": max_repairs + 1,
-        "script_path": _rel_or_str(script_path, root_path) if script_path.exists() else None,
+        "attempts": attempts_used,
+        "script_path": None,
         "error": error_feedback,
     }
