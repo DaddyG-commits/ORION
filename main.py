@@ -78,7 +78,7 @@ def show_header(engine: OrionEngine) -> None:
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI engineering \n"
-            f"Provider: [cyan]{escape(str(engine.ai.provider_name))}[/cyan] | "
+            f"Developer: [cyan]{escape(str(DaddyG))}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
             f"Target: [yellow]{escape(active_target)}[/yellow]",
             border_style="cyan",
