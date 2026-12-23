@@ -37,6 +37,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}", re.IGNORECASE)
+
 
 class OrionKnowledgeStore:
     """
@@ -57,7 +59,7 @@ class OrionKnowledgeStore:
     MAX_COMPONENTS = 500
     MAX_CODE_EXCERPT = 4000
 
-    TOKEN_RE = re.compile(r"[a-z0-9_]{2,}", re.IGNORECASE)
+    TOKEN_RE = _TOKEN_RE
 
     STOPWORDS = {
         "the", "and", "for", "with", "this", "that",
@@ -119,7 +121,7 @@ class OrionKnowledgeStore:
         tag: {
             token
             for kw in keywords
-            for token in TOKEN_RE.findall(kw.lower())
+            for token in _TOKEN_RE.findall(kw.lower())
         }
         for tag, keywords in TAG_MAP.items()
     }
