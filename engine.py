@@ -256,11 +256,10 @@ class OrionEngine:
             )
         return (
             "If `SecureTransport` is available in globals/namespace (not None), instantiate "
-            "`SecureTransport(target)`. Note that `.get(...)`, `.post(...)`, and `.close()` may be "
-            "async coroutines (use `asyncio.run(...)` or `inspect.isawaitable(...)` to await/close "
-            "them cleanly and never leave unawaited coroutines), while `.request_sync(...)` "
-            "(returns TransportResponse) and `.request(method, path, payload=...)` (returns "
-            "(status_code, headers, text)) are synchronous. "
+            "`SecureTransport(target)` inside a `try ... finally` block and close it cleanly "
+            "(`close_sync()` in sync code, `await close()` in async code) so no coroutines leak. "
+            "Prefer `resp.headers` or `resp.getheaders()` on `TransportResponse` rather than "
+            "assuming `urllib`-only methods. "
             "Otherwise fall back to `urllib.request` / `httpx`. "
             "Never place `break` or `continue` outside an active `for` or `while` loop. "
             "Keep the code concise and self-contained (under ~90 lines). "
@@ -686,6 +685,15 @@ class OrionEngine:
             })
         return schemas
 
+    @staticmethod
+    def _has_successful_module_output(chained_results: dict[str, Any]) -> bool:
+        if not chained_results:
+            return False
+        return any(
+            isinstance(res, dict) and res.get("status") not in (None, "error", "failed")
+            for res in chained_results.values()
+        )
+
     def _run_tool_calling_loop(
         self,
         client_id: str,
@@ -744,8 +752,9 @@ class OrionEngine:
                         )
                     if hasattr(self.ai, "log_step_progress"):
                         self.ai.log_step_progress(step_idx, status="continued_after_error", notes=str(exc))
-            digest = self._build_finding_digest(target_url, task, report, chained_results)
-            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
+            if not self._has_successful_module_output(chained_results):
+                digest = self._build_finding_digest(target_url, task, report, chained_results)
+                probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
             return chained_results, probe_result
 
         messages: list[dict[str, Any]] = [
@@ -898,7 +907,7 @@ class OrionEngine:
                             lesson=str(exc),
                         )
 
-        if probe_result is None:
+        if probe_result is None and not self._has_successful_module_output(chained_results):
             digest = self._build_finding_digest(target_url, task, report, chained_results)
             probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
 
@@ -1008,7 +1017,7 @@ class OrionEngine:
                 client_id, target_url, task, report
             )
 
-        if generate_script and probe_result is None:
+        if generate_script and probe_result is None and not self._has_successful_module_output(chained_results):
             digest = self._build_finding_digest(target_url, task, report, chained_results)
             probe_result = self._run_reactive_probe(
                 client_id, target_url, task, digest, max_repairs=2
@@ -1152,7 +1161,7 @@ class OrionEngine:
     ) -> dict[str, Any]:
         action_raw = str(step_obj.get("action") or "")
         purpose_raw = str(step_obj.get("purpose") or "")
-        action_l = action_raw.lower()
+        action_l = action_raw.lower().strip()
         target_url = self._normalize_target_url(active_target)
 
         if client_id and self.authorize_client_domain(client_id, active_target):
@@ -1167,6 +1176,27 @@ class OrionEngine:
 
         if any(k in action_l for k in ("shell", "terminal", "bash", "cli")) and hasattr(self.ai, "run_shell"):
             return self.ai.run_shell(f"echo 'Checking target {target_url}'")
+
+        exec_match = re.match(r"^exec\s+([a-zA-Z0-9_]+)", action_l)
+        if exec_match:
+            mod_name = exec_match.group(1)
+            record = self.registry.get(mod_name)
+            if record and record.get("approved", False):
+                res = self.execute_module(
+                    mod_name,
+                    {
+                        "client_id": client_id,
+                        "target": target_url,
+                        "base_url": target_url,
+                        "step": step_obj,
+                        "prior_evidence": self._recent_evidence_context(),
+                    },
+                )
+                if isinstance(res, dict) and res:
+                    return {
+                        **res,
+                        "evidence_summary": self._summarize_evidence(res),
+                    }
 
         candidates: list[str] = []
         if any(k in action_l for k in ("recon", "subdomain", "surface", "endpoint", "discovery")):
@@ -1195,6 +1225,17 @@ class OrionEngine:
                             **res,
                             "evidence_summary": self._summarize_evidence(res),
                         }
+
+        if not (
+            bool(step_obj.get("allow_codegen"))
+            or action_l.startswith(("build ", "create ", "generate "))
+        ):
+            return {
+                "status": "skipped_codegen",
+                "target": target_url,
+                "action": action_raw,
+                "reason": "No approved module matched step; skipped dynamic codegen.",
+            }
 
         adaptive_res = self.run_adaptive(
             task=(
