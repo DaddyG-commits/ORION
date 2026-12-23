@@ -66,8 +66,19 @@ LOCAL_HOSTS = {
 }
 
 
+def _env_or_legacy(primary: str, legacy: str, default: str | None = None) -> str | None:
+    val = os.getenv(primary)
+    if val is not None and val.strip() != "":
+        return val
+    legacy_val = os.getenv(legacy)
+    if legacy_val is not None and legacy_val.strip() != "":
+        return legacy_val
+    return default
+
+
 def _evidence_dir() -> Path:
-    path = Path(os.getenv("NEXUS_EVIDENCE_DIR", "nexus_evidence"))
+    raw = _env_or_legacy("ORION_EVIDENCE_DIR", "NEXUS_EVIDENCE_DIR", "orion_evidence") or "orion_evidence"
+    path = Path(raw)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -132,11 +143,23 @@ class LiveLoginVerifier:
         self.origin = self._origin(self.target_url)
         self.shared_context = shared_context or {}
 
-        self.username = os.getenv("NEXUS_TEST_USERNAME") or self.shared_context.get("test_username")
-        self.password = os.getenv("NEXUS_TEST_PASSWORD") or self.shared_context.get("test_password")
-        self.login_path = os.getenv("NEXUS_LOGIN_PATH", "/login")
-        self.identity_path = os.getenv("NEXUS_IDENTITY_PATH", "/api/me")
-        self.logout_path = os.getenv("NEXUS_TEST_LOGOUT_PATH")
+        self.username = (
+            self.shared_context.get("orion_user_id")
+            or _env_or_legacy("ORION_USER_ID", "NEXUS_TEST_USERNAME")
+            or self.shared_context.get("test_username")
+        )
+        self.password = (
+            self.shared_context.get("orion_pass")
+            or _env_or_legacy("ORION_PASS", "NEXUS_TEST_PASSWORD")
+            or self.shared_context.get("test_password")
+        )
+        self.login_path = (
+            _env_or_legacy("ORION_LOGIN_PATH", "NEXUS_LOGIN_PATH", "/login") or "/login"
+        )
+        self.identity_path = (
+            _env_or_legacy("ORION_IDENTITY_PATH", "NEXUS_IDENTITY_PATH", "/api/me") or "/api/me"
+        )
+        self.logout_path = _env_or_legacy("ORION_LOGOUT_PATH", "NEXUS_TEST_LOGOUT_PATH")
 
         self.findings: list[dict[str, Any]] = []
         self.evidence: list[dict[str, Any]] = []
@@ -360,7 +383,7 @@ class LiveLoginVerifier:
             await self._record(
                 "INFO",
                 "Synthetic credentials unavailable",
-                "Configure NEXUS_TEST_USERNAME and NEXUS_TEST_PASSWORD environment variables or shared context.",
+                "Configure ORION_USER_ID and ORION_PASS environment variables or shared context.",
             )
             return False
 
@@ -660,7 +683,7 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
         if isinstance(payload.get("shared_context"), dict)
         else {}
     )
-    for key in ("test_username", "test_password", "endpoints"):
+    for key in ("orion_user_id", "orion_pass", "test_username", "test_password", "endpoints"):
         if key not in shared_context and key in payload:
             shared_context = {**shared_context, key: payload[key]}
 
@@ -677,7 +700,7 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 async def main() -> None:
-    target = os.getenv("NEXUS_TARGET_URL", "https://cryptobytes.online")
+    target = _env_or_legacy("ORION_TARGET_URL", "NEXUS_TARGET_URL", "https://cryptobytes.online") or "https://cryptobytes.online"
     report = await run_live_login_verifier(target_url=target)
     print(json.dumps(report["summary"], indent=2))
     print("Login verified:", report["result"]["login_verified"])
