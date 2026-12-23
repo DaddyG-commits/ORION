@@ -10,9 +10,13 @@ import os
 import re
 from typing import Any
 
-from modules.telegram_notifier import send_telegram_alert
+try:
+    from modules.telegram_notifier import send_telegram_alert
+except ImportError:
+    async def send_telegram_alert(*args: Any, **kwargs: Any) -> None:
+        return None
 
-LOOT_DIR = "loot_output"
+LOOT_DIR = os.getenv("ORION_LOOT_DIR", "loot_output")
 
 CHALLENGE_PATTERNS = [
     r"<title>\s*security check\s*</title>",
@@ -31,14 +35,27 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 _background_tasks: set[asyncio.Task] = set()
 
+NON_VERIFIED_FINDING_TYPES = {
+    "ORION_ARTIFACT",
+    "SESSION_SEED_HARVESTED",
+    "DOM_BUNDLE_HARVEST",
+    "DOM_BUNDLE_INSPECTION_ARTEFACTS",
+}
+
 
 def should_persist_loot(
     finding_type: str,
     status: int,
     body: str,
     extra_loot: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
 ) -> tuple[bool, str]:
-    """Filters out challenge pages and non-actionable responses before disk/alert writes."""
+    """Filters out challenge pages, unverified artifacts, and non-actionable responses."""
+    finding_upper = str(finding_type or "").strip().upper()
+    if not force and (not finding_upper or finding_upper in NON_VERIFIED_FINDING_TYPES):
+        return False, "Unverified artifact finding_type (pass force=True to persist)"
+
     if status in (401, 403, 404, 405, 406, 429, 502, 503):
         return False, f"HTTP {status}"
 
@@ -46,14 +63,13 @@ def should_persist_loot(
     extra_text = json.dumps(extra_loot, default=str) if isinstance(extra_loot, dict) else ""
     combined = f"{content}\n{extra_text}".strip()
 
-    if _CHALLENGE_RE.search(combined):
+    if not force and _CHALLENGE_RE.search(combined):
         return False, "Challenge/WAF page signature"
 
     stripped = content.lstrip().lower()
     is_html = stripped.startswith("<!doctype html") or stripped.startswith("<html")
-    finding_upper = str(finding_type or "").upper()
     html_findings = {"XSS", "DOM_XSS", "OPEN_REDIRECT", "CORS_MISCONFIG", "HTML_INJECTION"}
-    if is_html and not any(tag in finding_upper for tag in html_findings):
+    if not force and is_html and not any(tag in finding_upper for tag in html_findings):
         return False, "HTML shell for non-HTML finding"
 
     return True, ""
@@ -96,6 +112,20 @@ def _coerce_status(raw_status: Any, default: int = 200) -> int:
         return default
 
 
+def _has_verified_findings(payload: dict[str, Any]) -> bool:
+    for key in ("findings", "verified_findings", "frames"):
+        val = payload.get(key)
+        if isinstance(val, list) and len(val) > 0:
+            return True
+    shared = payload.get("shared_context")
+    if isinstance(shared, dict):
+        for key in ("findings", "verified_findings"):
+            val = shared.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return True
+    return False
+
+
 def save_session_loot(
     target: str,
     endpoint: str,
@@ -104,9 +134,17 @@ def save_session_loot(
     headers: dict[str, Any] | None,
     body: str,
     extra_loot: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
 ) -> dict[str, Any] | None:
     status_code = _coerce_status(status, default=200)
-    allowed, reason = should_persist_loot(finding_type, status_code, body, extra_loot)
+    allowed, reason = should_persist_loot(
+        finding_type,
+        status_code,
+        body,
+        extra_loot,
+        force=force,
+    )
     if not allowed:
         print(
             f"\033[93m[~] Skipped artifact persistence [{finding_type}] on {endpoint}: {reason}\033[0m",
@@ -180,6 +218,8 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
     payload = input_data if isinstance(input_data, dict) else {}
     target = str(payload.get("target") or payload.get("url") or "").strip()
     body = payload.get("body") if payload.get("body") is not None else payload.get("data")
+    force = bool(payload.get("force", False))
+    finding_type = str(payload.get("finding_type") or "ORION_ARTIFACT")
 
     if not target and body is None:
         return {
@@ -188,21 +228,42 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
             "reason": "No 'target' or 'body' provided in input_data.",
         }
 
+    if not force and not _has_verified_findings(payload) and finding_type.upper() in NON_VERIFIED_FINDING_TYPES:
+        return {
+            "status": "skipped",
+            "module": "loot_logger",
+            "persisted": False,
+            "reason": "No verified findings in payload (pass force=True to persist).",
+            "saved_files": [],
+            "integrity_hash": None,
+            "record": None,
+        }
+
     explicit_extra = payload.get("extra_loot") if isinstance(payload.get("extra_loot"), dict) else {}
     saved = save_session_loot(
         target=target or "target",
         endpoint=str(payload.get("endpoint") or "orion_exec"),
-        finding_type=str(payload.get("finding_type") or "ORION_ARTIFACT"),
+        finding_type=finding_type,
         status=_coerce_status(payload.get("status"), default=200),
         headers=payload.get("headers") if isinstance(payload.get("headers"), dict) else {},
         body=body if isinstance(body, str) else json.dumps(body, default=str),
         extra_loot=explicit_extra,
+        force=force,
     )
+    if saved is None:
+        return {
+            "status": "skipped",
+            "module": "loot_logger",
+            "persisted": False,
+            "saved_files": [],
+            "integrity_hash": None,
+            "record": None,
+        }
     return {
         "status": "completed",
         "module": "loot_logger",
-        "persisted": saved is not None,
-        "saved_files": saved["saved_files"] if saved else [],
-        "integrity_hash": saved["integrity_hash"] if saved else None,
+        "persisted": True,
+        "saved_files": saved["saved_files"],
+        "integrity_hash": saved["integrity_hash"],
         "record": saved,
     }
