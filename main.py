@@ -1,5 +1,6 @@
 import json
 import re
+from typing import Any
 from urllib.parse import urlparse
 
 from rich.console import Console
@@ -27,7 +28,9 @@ BANNER = r"""
 BANNER_COLORS = ["#00ffff", "#00d7ff", "#00afff", "#0087ff", "#5f5fff", "#875fff", "#af87ff"]
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\^\[\[[0-9;?]*[a-zA-Z~]?")
-_HOST_RE = re.compile(r"^(?:https?://)?[A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|localhost)(?::\d+)?(?:/.*)?$")
+_HOST_RE = re.compile(
+    r"^(?:https?://)?(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|localhost))(?::\d+)?(?:/.*)?$"
+)
 
 
 def _clean_terminal_input(raw: str) -> str:
@@ -37,7 +40,7 @@ def _clean_terminal_input(raw: str) -> str:
 
 def _is_valid_target(target: str) -> bool:
     t = (target or "").strip()
-    if not t or "<" in t or ">" in t:
+    if not t or "<" in t or ">" in t or any(ch.isspace() for ch in t):
         return False
     if not _HOST_RE.match(t):
         return False
@@ -58,6 +61,8 @@ def _status_style(status: str | None) -> str:
 
 def _active_target(engine: OrionEngine) -> str:
     mem = getattr(engine.ai, "memory", {}) or {}
+    if not isinstance(mem, dict):
+        return "none"
     return str(mem.get("active_target") or "none")
 
 
@@ -71,7 +76,7 @@ def _show_target_bar(engine: OrionEngine, phase_label: str | None = None) -> Non
     )
 
 
-def get_system_status(engine: OrionEngine) -> dict:
+def get_system_status(engine: OrionEngine) -> dict[str, Any]:
     if hasattr(engine, "status") and callable(engine.status):
         raw_status = engine.status()
         if isinstance(raw_status, dict):
@@ -79,6 +84,8 @@ def get_system_status(engine: OrionEngine) -> dict:
         return {"status": str(raw_status)}
 
     mem = getattr(engine.ai, "memory", {}) or {}
+    if not isinstance(mem, dict):
+        mem = {}
     return {
         "provider": getattr(engine.ai, "provider_name", "unknown"),
         "model": getattr(engine.ai, "model", "unknown"),
@@ -99,11 +106,12 @@ def show_header(engine: OrionEngine) -> None:
     console.print("  [dim]Engineered by [/dim] [bold #a3e635]DaddyG[/bold #a3e635]\n")
 
     active_target = _active_target(engine)
+    model_name = str(getattr(engine.ai, "model", "unknown"))
     console.print(
         Panel(
             "[bold green]ORION[/bold green] • adaptive local AI attack framework \n"
             f"Developer: [cyan]{escape('REDTEAM')}[/cyan] | "
-            f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
+            f"Model: [cyan]{escape(model_name)}[/cyan] | "
             f"Target: [yellow]{escape(active_target)}[/yellow]",
             border_style="cyan",
             expand=False,
@@ -144,20 +152,24 @@ def show_help() -> None:
     console.print(table)
 
 
-def display_result(result: dict) -> None:
-    status = str(result.get("status", "unknown"))
+def display_result(result: dict[str, Any]) -> None:
+    safe_result = result if isinstance(result, dict) else {"result": result}
+    status = str(safe_result.get("status", "unknown"))
     color = _status_style(status)
 
     console.print(
         Panel(
-            json.dumps(result, indent=2, ensure_ascii=False, default=str),
-            title=f"Adaptive Engineering: {status.upper()}",
+            json.dumps(safe_result, indent=2, ensure_ascii=False, default=str),
+            title=f"Adaptive Engineering: {escape(status.upper())}",
             border_style=color,
         )
     )
 
 
-def _render_campaign_summary(campaign_res: dict) -> None:
+def _render_campaign_summary(campaign_res: dict[str, Any]) -> None:
+    if not isinstance(campaign_res, dict):
+        return
+
     steps = campaign_res.get("completed_steps") or []
     if steps:
         table = Table(title="Campaign Step Evidence")
@@ -194,15 +206,21 @@ def _render_campaign_summary(campaign_res: dict) -> None:
         )
 
 
-def _execute_campaign_workflow(engine: OrionEngine, task: str, targets: list[str]) -> dict:
+def _execute_campaign_workflow(
+    engine: OrionEngine, task: str, targets: list[str]
+) -> dict[str, Any]:
     if hasattr(engine, "run_campaign") and callable(engine.run_campaign):
-        return engine.run_campaign(task, targets=targets)
-    if hasattr(engine.ai, "run_continuous_campaign") and callable(engine.ai.run_continuous_campaign):
-        return engine.ai.run_continuous_campaign(task, targets=targets)
-    return {"status": "completed", "output": engine.ask(task)}
+        res = engine.run_campaign(task, targets=targets)
+    elif hasattr(engine.ai, "run_continuous_campaign") and callable(engine.ai.run_continuous_campaign):
+        res = engine.ai.run_continuous_campaign(task, targets=targets)
+    else:
+        return {"status": "completed", "output": engine.ask(task)}
+    return res if isinstance(res, dict) else {"status": "completed", "output": res}
 
 
-def _run_auto_target_pipeline(engine: OrionEngine, task: str, targets: list[str]) -> None:
+def _run_auto_target_pipeline(
+    engine: OrionEngine, task: str, targets: list[str]
+) -> None:
     """Advance from target capture -> Phase 1 planning -> Phase 2 execution."""
     active = _active_target(engine)
     _show_target_bar(engine, "Phase 1/2: Attack Surface & Planning")
@@ -264,6 +282,8 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     if action == "memory":
         mem = getattr(engine.ai, "memory", {}) or {}
+        if not isinstance(mem, dict):
+            mem = {}
         _show_target_bar(engine)
         console.print(
             Panel(
@@ -343,6 +363,8 @@ def handle(engine: OrionEngine, command: str) -> bool:
         table.add_column("Source")
 
         for item in modules:
+            if not isinstance(item, dict):
+                continue
             digest = str(item.get("sha256") or item.get("hash") or "")[:8] or "-"
             table.add_row(
                 str(item.get("name") or "unknown"),
@@ -361,7 +383,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         console.print(f"Discovered {len(candidates)} Python candidate(s).")
 
         for name in candidates:
-            console.print(f" • {name}")
+            console.print(f" • {escape(str(name))}")
 
         return True
 
@@ -375,7 +397,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         console.print(f"Synced and approved {len(synced)} module(s).")
         for name in synced:
             ver = by_name.get(name, {}).get("version", "?")
-            console.print(f" • {name} (v{ver})")
+            console.print(f" • {escape(str(name))} (v{escape(str(ver))})")
         return True
 
     if action == "exec":
@@ -386,12 +408,17 @@ def handle(engine: OrionEngine, command: str) -> bool:
         module_name = parts[1]
         split_cmd = clean_cmd.split(maxsplit=2)
         raw_json = split_cmd[2].strip() if len(split_cmd) > 2 else ""
-        input_data: dict = {}
+        input_data: dict[str, Any] = {}
 
         if raw_json:
-            parsed = json.loads(raw_json)
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                console.print(f"[red]Invalid JSON input for exec: {escape(str(exc))}[/red]")
+                return True
             if not isinstance(parsed, dict):
-                raise ValueError("JSON input for exec must be a JSON object.")
+                console.print("[red]JSON input for exec must be a JSON object.[/red]")
+                return True
             input_data = parsed
 
         if input_data and hasattr(engine.ai, "extract_and_store_targets"):
@@ -399,11 +426,12 @@ def handle(engine: OrionEngine, command: str) -> bool:
         _show_target_bar(engine, f"Exec: {module_name}")
 
         output = engine.execute_module(module_name, input_data)
-        out_status = output.get("status") if isinstance(output, dict) else "completed"
+        safe_output = output if isinstance(output, dict) else {"result": output}
+        out_status = safe_output.get("status") or "completed"
         console.print(
             Panel(
-                json.dumps(output, indent=2, ensure_ascii=False, default=str),
-                title=f"Module Output: {module_name} • Target: {escape(_active_target(engine))}",
+                json.dumps(safe_output, indent=2, ensure_ascii=False, default=str),
+                title=f"Module Output: {escape(module_name)} • Target: {escape(_active_target(engine))}",
                 border_style=_status_style(str(out_status)),
             )
         )
@@ -414,7 +442,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             console.print("[yellow]Usage: rollback <component>[/yellow]")
             return True
 
-        console.print(engine.rollback(parts[1]))
+        console.print(escape(str(engine.rollback(parts[1]))))
         return True
 
     if action == "plan":
@@ -487,8 +515,12 @@ def handle(engine: OrionEngine, command: str) -> bool:
             target=target,
             task=task,
         )
+        if not isinstance(report, dict):
+            report = {"status": "completed", "result": report}
 
         chained = report.get("chained_modules") or {}
+        if not isinstance(chained, dict):
+            chained = {}
         reactive_probe = report.get("reactive_probe")
         probe_history = report.get("probe_history") or []
         custom_script = report.get("custom_script")
@@ -537,7 +569,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
                                 for k, v in chained.items()
                             },
                             "custom_script": custom_script,
-                            "probe_cycles": len(probe_history),
+                            "probe_cycles": len(probe_history) if isinstance(probe_history, list) else 0,
                             "probe_history": probe_history,
                             "reactive_probe": reactive_probe,
                         },
@@ -551,7 +583,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
         console.print(
             Panel(
-                analysis,
+                str(analysis or ""),
                 title="Qwen Red-Team Analysis",
                 border_style="green",
             )
@@ -571,7 +603,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
     console.print(
         Panel(
-            response,
+            str(response or ""),
             title=f"ORION AI • Target: {escape(_active_target(engine))}",
             border_style="green",
         )
@@ -583,7 +615,7 @@ def main() -> None:
     try:
         engine = OrionEngine()
     except Exception as exc:
-        console.print(f"[red]Initialization failed: {exc}[/red]")
+        console.print(f"[red]Initialization failed: {escape(str(exc))}[/red]")
         return
 
     show_header(engine)
@@ -607,7 +639,7 @@ def main() -> None:
                 if not handle(engine, command):
                     break
             except Exception as exc:
-                console.print(f"[red]Operation failed: {exc}[/red]")
+                console.print(f"[red]Operation failed: {escape(str(exc))}[/red]")
 
         except (KeyboardInterrupt, EOFError):
             console.print("\n[cyan]ORION shutting down.[/cyan]")
