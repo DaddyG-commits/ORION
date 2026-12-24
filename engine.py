@@ -261,8 +261,9 @@ class OrionEngine:
         """Push structured module output + loot/evidence metadata back into OllamaBrain memory."""
         if not hasattr(self.ai, "memory") or not isinstance(self.ai.memory, dict):
             return
-        tgt = self._normalize_target_url(target or str(result.get("target") or "")) or "unspecified"
-        summary = self._summarize_evidence(result)
+        safe_result = result if isinstance(result, dict) else {"status": "error", "error": "non-dict result"}
+        tgt = self._normalize_target_url(target or str(safe_result.get("target") or "")) or "unspecified"
+        summary = self._summarize_evidence(safe_result)
         loot_refs = self._collect_recent_loot_artifacts(limit=6)
 
         feedback_store = self.ai.memory.setdefault("module_feedback", {})
@@ -271,10 +272,10 @@ class OrionEngine:
             self.ai.memory["module_feedback"] = feedback_store
         tgt_feedback = feedback_store.setdefault(tgt, {})
         tgt_feedback[module_name] = {
-            "status": result.get("status", "completed"),
+            "status": safe_result.get("status", "completed"),
             "summary": summary,
-            "report_path": result.get("report_path"),
-            "saved_files": result.get("saved_files") or [],
+            "report_path": safe_result.get("report_path"),
+            "saved_files": safe_result.get("saved_files") or [],
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -287,8 +288,8 @@ class OrionEngine:
             for p in summary.get("interesting_paths") or []:
                 if isinstance(p, dict) and p.get("path"):
                     endpoints.append(str(p["path"]))
-            status_val = str(result.get("status") or "completed")
-            reason_val = str(result.get("reason") or "")
+            status_val = str(safe_result.get("status") or "completed")
+            reason_val = str(safe_result.get("reason") or "")
             note = f"{module_name}:{status_val}" + (f"({reason_val})" if reason_val else "")
             notes.append(note[:160])
             if (endpoints or notes) and hasattr(self.ai, "update_attack_surface"):
@@ -425,6 +426,8 @@ class OrionEngine:
     @staticmethod
     def _summarize_evidence(payload: Any) -> dict[str, Any]:
         """Extract compact, concrete facts from module or probe outputs for subsequent steps."""
+        if payload is None:
+            return {"status": "error", "error": "NoneType", "raw_type": "NoneType"}
         if not isinstance(payload, dict):
             return {"raw_type": type(payload).__name__}
 
@@ -1593,6 +1596,10 @@ class OrionEngine:
                     "shared_context": dict(ctx),
                     "prior_evidence": self._recent_evidence_context(),
                 }
+                if mod_name == "loot_logger":
+                    step_payload.setdefault("loot_type", "campaign_step")
+                    step_payload.setdefault("event", action_raw or "campaign_step")
+                    step_payload.setdefault("details", {"target": target_url, "purpose": purpose_raw})
                 if force_flag:
                     step_payload["force"] = True
                 res = self.execute_module(mod_name, step_payload)
@@ -1603,6 +1610,13 @@ class OrionEngine:
                         **res,
                         "evidence_summary": self._summarize_evidence(res),
                     }
+                return {
+                    "status": "error",
+                    "module": mod_name,
+                    "target": target_url,
+                    "error": "Module returned empty or None output.",
+                    "evidence_summary": self._summarize_evidence(res),
+                }
 
         if client_id and self.authorize_client_domain(client_id, active_target) and action_l in ("", "assess", "full_assessment"):
             return self.assess_target(
@@ -1727,6 +1741,9 @@ class OrionEngine:
             if isinstance(step_entry, dict):
                 out = step_entry.get("output")
                 if "output" in step_entry:
+                    if out is None:
+                        out = {"status": "error", "error": "NoneType"}
+                        step_entry["output"] = out
                     step_entry["evidence_summary"] = self._summarize_evidence(out)
                     self._merge_module_context(shared_context, out)
                     if isinstance(out, dict):
@@ -1872,7 +1889,12 @@ class OrionEngine:
         self._log(f"[engine] Executing module '{module_name}'...")
         if hasattr(self.loader, "execute"):
             raw_res = self.loader.execute(module_name, payload)
-            result = raw_res if isinstance(raw_res, dict) else {"result": raw_res}
+            if raw_res is None:
+                result = {"status": "error", "module": module_name, "error": "loader.execute returned None"}
+            elif isinstance(raw_res, dict):
+                result = raw_res
+            else:
+                result = {"result": raw_res}
         else:
             mod_path = self.modules_dir / f"{module_name}.py"
             if not mod_path.exists():
@@ -1888,7 +1910,12 @@ class OrionEngine:
             if not callable(runner):
                 raise RuntimeError(f"Module '{module_name}' does not define run(input_data).")
             raw = runner(payload)
-            result = raw if isinstance(raw, dict) else {"result": raw}
+            if raw is None:
+                result = {"status": "error", "module": module_name, "error": "module run() returned None"}
+            elif isinstance(raw, dict):
+                result = raw
+            else:
+                result = {"result": raw}
 
         if not result:
             result = {"status": "completed_empty_output", "module": module_name}
