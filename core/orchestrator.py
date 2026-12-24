@@ -73,6 +73,13 @@ class AdaptiveOrchestrator:
             return f"https://{raw}"
         return raw
 
+    def _relative_to_root(self, path_like: Path | str) -> str:
+        p = Path(path_like)
+        try:
+            return str(p.resolve().relative_to(self.root))
+        except ValueError:
+            return str(p)
+
     @classmethod
     def _is_non_retryable_error(cls, message: str) -> bool:
         low = (message or "").lower()
@@ -96,6 +103,13 @@ class AdaptiveOrchestrator:
                         "retryable": False,
                     }
                 res = run_fn(payload)
+                if res is None:
+                    return {
+                        "status": "error",
+                        "module": module_name,
+                        "error": "Module run(input_data) returned None",
+                        "retryable": True,
+                    }
                 if not isinstance(res, dict):
                     return {
                         "status": "completed",
@@ -110,13 +124,6 @@ class AdaptiveOrchestrator:
                 non_retryable = isinstance(exc, (ImportError, PermissionError)) or (
                     self._is_non_retryable_error(err_text)
                 )
-                if isinstance(exc, ModuleNotFoundError):
-                    return {
-                        "status": "error",
-                        "module": module_name,
-                        "error": err_text,
-                        "retryable": False,
-                    }
                 last_err = err_text
                 if non_retryable:
                     return {
@@ -213,8 +220,15 @@ def run(input_data: dict | None = None) -> dict:
     if not url.startswith(("http://", "https://")):
         url = f"https://{{url}}"
 
-    with httpx.Client(verify=True, timeout=10.0, follow_redirects=True) as client:
-        resp = client.get(url)
+    try:
+        with httpx.Client(verify=True, timeout=10.0, follow_redirects=True) as client:
+            resp = client.get(url)
+    except httpx.HTTPError as exc:
+        return {{
+            "status": "error",
+            "target": url,
+            "error": f"{{type(exc).__name__}}: {{exc}}",
+        }}
 
     headers_lower = {{k.lower(): v for k, v in resp.headers.items()}}
     set_cookies = resp.headers.get_list("set-cookie") if hasattr(resp.headers, "get_list") else []
@@ -291,7 +305,7 @@ if __name__ == "__main__":
                 self._merge_context(shared_context, out)
 
         custom_script = self._generate_custom_check(client_id, target_url, task, ev)
-        rel_script = str(custom_script.relative_to(self.root))
+        rel_script = self._relative_to_root(custom_script)
 
         statuses = {
             k: (v.get("status") if isinstance(v, dict) else "unknown")
@@ -299,7 +313,7 @@ if __name__ == "__main__":
         }
         overall_status = (
             "completed"
-            if all(s == "completed" for s in statuses.values())
+            if statuses and all(s == "completed" for s in statuses.values())
             else "partial"
         )
 
@@ -363,7 +377,7 @@ if __name__ == "__main__":
             "name": name,
             "language": language,
             "validation": validation,
-            "artifact": str(artifact.relative_to(self.root)),
+            "artifact": self._relative_to_root(artifact),
             "attempt": attempt,
         })
 
@@ -398,7 +412,9 @@ if __name__ == "__main__":
                 raise PermissionError(
                     "Provide client_id, target and capability together."
                 )
-            self.permissions.authorize(client_id, target, capability)
+            self.permissions.authorize(
+                str(client_id), str(target), str(capability)
+            )
 
         self.record({
             "event": "adaptive_task_started",
@@ -421,8 +437,10 @@ if __name__ == "__main__":
         )
 
         last_error: str | None = None
+        attempts_used = 0
 
         for attempt in range(max_repairs + 1):
+            attempts_used = attempt + 1
             try:
                 name, artifact, _validation = self._generate(
                     requirement,
@@ -458,9 +476,9 @@ if __name__ == "__main__":
                     "task": task,
                     "plan": plan,
                     "component": name,
-                    "artifact": str(artifact.relative_to(self.root)),
-                    "integrated_path": str(integrated.relative_to(self.root)),
-                    "attempts": attempt + 1,
+                    "artifact": self._relative_to_root(artifact),
+                    "integrated_path": self._relative_to_root(integrated),
+                    "attempts": attempts_used,
                     "result": result,
                 }
 
@@ -504,7 +522,7 @@ if __name__ == "__main__":
             "status": "failed",
             "task": task,
             "plan": plan,
-            "attempts": attempt + 1 if "attempt" in locals() else 1,
+            "attempts": max(1, attempts_used),
             "last_error": last_error,
         }
 
