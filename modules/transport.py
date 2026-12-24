@@ -202,12 +202,14 @@ class SecureTransport:
         payload: Any = None,
         json_data: Any = None,
         data: Any = None,
+        json: Any = None,
         max_response_bytes: int | None = None,
     ) -> TransportResponse:
         limit = self.max_response_bytes if max_response_bytes is None else max(1024, int(max_response_bytes))
         url = self._resolve_url(path)
         req_headers = {str(k): str(v) for k, v in (headers or {}).items() if k is not None and v is not None}
-        json_body, content_body, form_data = self._split_body_args(payload, json_data, data)
+        effective_json = json if json is not None else json_data
+        json_body, content_body, form_data = self._split_body_args(payload, effective_json, data)
         started = time.monotonic()
 
         try:
@@ -407,15 +409,25 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
         cookies=payload.get("cookies") if isinstance(payload.get("cookies"), dict) else None,
     )
     try:
-        resp = transport.request_sync(method, path)
+        effective_json = payload.get("json_data")
+        if effective_json is None:
+            effective_json = payload.get("json")
+        resp = transport.request_sync(
+            method,
+            path,
+            payload=payload.get("payload"),
+            json_data=effective_json,
+            data=payload.get("data"),
+        )
         result: dict[str, Any] = {
-            "status": "completed",
+            "status": "error" if resp.error else "completed",
             "module": "transport",
             "target": target,
             "path": path,
             "http_status": resp.status_code,
             "url": resp.url,
             "elapsed_ms": resp.elapsed_ms,
+            "cookies": resp.cookies,
             "body_sample": resp.text[:500],
         }
         if resp.error:
