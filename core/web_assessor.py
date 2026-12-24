@@ -3,8 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 import json
+import os
 from pathlib import Path
 import ssl
+import tempfile
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -42,9 +44,9 @@ class RedTeamWebAssessor:
         reports_dir: Path | str | None = None,
     ) -> None:
         self.policy = policy
-        self.timeout = float(timeout)
+        self.timeout = max(0.1, float(timeout))
         self.verify_ssl = bool(verify_ssl)
-        self.user_agent = user_agent
+        self.user_agent = str(user_agent or "ORION-WebAssessor/1.0")
         self.reports_dir = Path(reports_dir) if reports_dir is not None else None
 
     @staticmethod
@@ -59,6 +61,18 @@ class RedTeamWebAssessor:
             raise ValueError(f"Invalid HTTP/HTTPS target: {target}")
         return cleaned
 
+    @staticmethod
+    def _merge_headers(target_map: dict[str, str], raw_items: Any) -> None:
+        if raw_items is None:
+            return
+        for k, v in raw_items:
+            key_lower = str(k).lower()
+            val = str(v)
+            if key_lower in target_map:
+                target_map[key_lower] = f"{target_map[key_lower]}, {val}"
+            else:
+                target_map[key_lower] = val
+
     def _build_opener(self, cookie_jar: CookieJar) -> Any:
         ctx = ssl.create_default_context()
         if not self.verify_ssl:
@@ -70,7 +84,17 @@ class RedTeamWebAssessor:
         )
 
     @staticmethod
+    def _cookie_has_httponly(cookie: Any) -> bool:
+        if cookie.has_nonstandard_attr("HttpOnly") or cookie.has_nonstandard_attr("httponly"):
+            return True
+        rest = getattr(cookie, "_rest", None)
+        if isinstance(rest, dict):
+            return any(str(k).lower() == "httponly" for k in rest)
+        return False
+
+    @classmethod
     def _analyze_cookies(
+        cls,
         headers_map: dict[str, str],
         cookie_jar: CookieJar,
     ) -> dict[str, Any]:
@@ -80,10 +104,7 @@ class RedTeamWebAssessor:
         cookies_info: list[dict[str, Any]] = []
 
         for cookie in cookie_jar:
-            has_httponly = bool(
-                cookie.has_nonstandard_attr("HttpOnly")
-                or cookie.has_nonstandard_attr("httponly")
-            )
+            has_httponly = cls._cookie_has_httponly(cookie)
             has_secure = bool(cookie.secure)
             if not has_httponly:
                 any_missing_httponly = True
@@ -113,15 +134,42 @@ class RedTeamWebAssessor:
             "cookies": cookies_info,
         }
 
+    def _write_report(self, report: dict[str, Any]) -> str:
+        assert self.reports_dir is not None
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        out_file = self.reports_dir / f"web_assessor_{stamp}.json"
+        payload = json.dumps(report, indent=2, default=str, ensure_ascii=False) + "\n"
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".web_assessor-",
+            suffix=".tmp",
+            dir=str(self.reports_dir),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, out_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            raise
+        return str(out_file)
+
     def assess(self, target: str, client_id: str | None = None) -> dict[str, Any]:
+        requested_url = self._normalize_url(target)
+        parsed = urlsplit(requested_url)
+
         if self.policy is not None and client_id is not None:
             if not self.policy.authorize(client_id, target):
                 raise PermissionError(
                     f"Client '{client_id}' is not authorized for domain '{target}'."
                 )
 
-        requested_url = self._normalize_url(target)
-        parsed = urlsplit(requested_url)
         jar = CookieJar()
         opener = self._build_opener(jar)
 
@@ -141,27 +189,18 @@ class RedTeamWebAssessor:
 
         try:
             with opener.open(req, timeout=self.timeout) as resp:
-                status_code = getattr(resp, "status", None) or resp.getcode()
+                raw_status = getattr(resp, "status", None)
+                status_code = int(raw_status) if raw_status is not None else int(resp.getcode())
                 final_url = resp.geturl() or requested_url
-                for k, v in resp.headers.items():
-                    key_lower = k.lower()
-                    if key_lower in headers_map:
-                        headers_map[key_lower] = f"{headers_map[key_lower]}; {v}"
-                    else:
-                        headers_map[key_lower] = v
+                self._merge_headers(headers_map, resp.headers.items())
         except HTTPError as exc:
-            status_code = exc.code
+            status_code = int(exc.code)
             final_url = exc.geturl() or requested_url
             if exc.headers is not None:
-                for k, v in exc.headers.items():
-                    key_lower = k.lower()
-                    if key_lower in headers_map:
-                        headers_map[key_lower] = f"{headers_map[key_lower]}; {v}"
-                    else:
-                        headers_map[key_lower] = v
+                self._merge_headers(headers_map, exc.headers.items())
             error_message = f"HTTP {exc.code}: {exc.reason}"
         except (URLError, TimeoutError, OSError) as exc:
-            error_message = str(exc)
+            error_message = f"{type(exc).__name__}: {exc}"
 
         missing_headers = [
             hdr for hdr in SECURITY_HEADERS if hdr not in headers_map
@@ -188,10 +227,6 @@ class RedTeamWebAssessor:
         }
 
         if self.reports_dir is not None:
-            self.reports_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            out_file = self.reports_dir / f"web_assessor_{stamp}.json"
-            out_file.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-            report["report_path"] = str(out_file)
+            report["report_path"] = self._write_report(report)
 
         return report
