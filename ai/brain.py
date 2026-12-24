@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -381,6 +381,32 @@ class OllamaBrain:
         "SecureTransport module unavailable",
     )
 
+    _PROJECT_SKIP_DIRS = {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "node_modules",
+        "loot_output",
+        "orion_evidence",
+        "nexus_evidence",
+        "nexus_replays",
+        "reports",
+    }
+
+    _PROJECT_CODE_EXTS = {
+        ".py",
+        ".go",
+        ".toml",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".md",
+        ".sh",
+    }
+
     _PREAMBLE_LINE_RE = re.compile(
         r"^(?:"
         r"we are given|let's break down|let us break down|step-by-step analysis:|"
@@ -469,6 +495,10 @@ class OllamaBrain:
         self.max_campaign_steps = int(os.getenv("ORION_MAX_CAMPAIGN_STEPS", "48"))
         self.shell_timeout = float(os.getenv("ORION_SHELL_TIMEOUT", "60"))
         self.module_read_max_chars = int(os.getenv("ORION_MODULE_READ_MAX_CHARS", "8000"))
+        self.project_source_max_bytes = int(os.getenv("ORION_PROJECT_SOURCE_MAX_BYTES", "524288"))
+        self.project_source_context_enabled = os.getenv(
+            "ORION_PROJECT_SOURCE_CONTEXT", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
         self.work_dir = os.getenv(
             "ORION_WORK_DIR",
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -527,6 +557,211 @@ class OllamaBrain:
         if limit > 0 and len(text) > limit:
             return text[:limit] + f"\n# ... truncated ({len(text) - limit} chars remaining)"
         return text
+
+    def iter_project_line_chunks(
+        self,
+        *,
+        chunk_lines: int = 120,
+        overlap: int = 15,
+        include_dirs: tuple[str, ...] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield line-numbered source chunks across the project (including main.py, engine.py, core/)."""
+        root = os.path.abspath(self.work_dir)
+        allowed_roots = (
+            {os.path.abspath(os.path.join(root, d)) for d in include_dirs}
+            if include_dirs
+            else None
+        )
+        step = max(1, int(chunk_lines) - max(0, int(overlap)))
+
+        for current_root, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in self._PROJECT_SKIP_DIRS and not d.startswith(".")
+            )
+            current_abs = os.path.abspath(current_root)
+            if allowed_roots is not None:
+                in_scope = (
+                    current_abs == root
+                    or any(
+                        current_abs == r or current_abs.startswith(r + os.sep)
+                        for r in allowed_roots
+                    )
+                )
+                if not in_scope:
+                    continue
+
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if ext not in self._PROJECT_CODE_EXTS:
+                    continue
+
+                full_path = os.path.join(current_root, fname)
+                try:
+                    st = os.stat(full_path)
+                except OSError:
+                    continue
+                if st.st_size > self.project_source_max_bytes:
+                    continue
+
+                try:
+                    with open(full_path, "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+
+                rel_path = os.path.relpath(full_path, root).replace("\\", "/")
+                digest = hashlib.sha256(raw).hexdigest()
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+                total_lines = len(lines)
+
+                for start in range(0, total_lines, step):
+                    end = min(total_lines, start + int(chunk_lines))
+                    numbered = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start, end))
+                    yield {
+                        "path": rel_path,
+                        "sha256": digest,
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "total_lines": total_lines,
+                        "start_line": start + 1,
+                        "end_line": end,
+                        "content": numbered,
+                    }
+                    if end >= total_lines:
+                        break
+
+    def index_project_source(
+        self,
+        *,
+        force: bool = False,
+        chunk_lines: int = 120,
+        overlap: int = 15,
+    ) -> dict[str, dict[str, Any]]:
+        """Incrementally index file metadata and symbol counts across the entire project."""
+        index: dict[str, dict[str, Any]] = dict(self.memory.get("project_source_index") or {})
+        seen_paths: set[str] = set()
+        chunk_counts: dict[str, int] = {}
+        changed = False
+
+        for chunk in self.iter_project_line_chunks(chunk_lines=chunk_lines, overlap=overlap):
+            rel_path = chunk["path"]
+            seen_paths.add(rel_path)
+            chunk_counts[rel_path] = chunk_counts.get(rel_path, 0) + 1
+            prev = index.get(rel_path) or {}
+            if not force and prev.get("sha256") == chunk["sha256"]:
+                continue
+
+            entry = index.setdefault(
+                rel_path,
+                {
+                    "path": rel_path,
+                    "sha256": chunk["sha256"],
+                    "total_lines": chunk["total_lines"],
+                    "chunks": 0,
+                    "symbols": [],
+                },
+            )
+            entry["sha256"] = chunk["sha256"]
+            entry["total_lines"] = chunk["total_lines"]
+            entry["chunks"] = chunk_counts[rel_path]
+
+            if rel_path.endswith(".py") and chunk["start_line"] == 1:
+                try:
+                    full_path = os.path.join(self.work_dir, rel_path)
+                    with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+                        tree = ast.parse(fh.read())
+                    syms = [
+                        n.name
+                        for n in tree.body
+                        if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    ]
+                    entry["symbols"] = syms[:24]
+                except Exception:
+                    pass
+            changed = True
+
+        for rel_path, cnt in chunk_counts.items():
+            if rel_path in index and index[rel_path].get("chunks") != cnt:
+                index[rel_path]["chunks"] = cnt
+                changed = True
+
+        stale = [k for k in index if k not in seen_paths]
+        for k in stale:
+            del index[k]
+            changed = True
+
+        if changed:
+            self.memory["project_source_index"] = index
+            self._save_memory()
+        return index
+
+    def read_project_lines(
+        self,
+        rel_path: str,
+        *,
+        start_line: int = 1,
+        end_line: int = 200,
+    ) -> str:
+        """Read an exact 1-based line range from any project file (e.g. main.py, engine.py, core/*)."""
+        root = os.path.abspath(self.work_dir)
+        cleaned = (rel_path or "").lstrip("/").replace("\\", "/")
+        candidate = os.path.abspath(os.path.join(root, cleaned))
+        if candidate != root and not candidate.startswith(root + os.sep):
+            raise ValueError(f"Path escapes project root: {rel_path}")
+        if not os.path.isfile(candidate):
+            raise FileNotFoundError(f"Project file not found: {rel_path}")
+
+        with open(candidate, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+
+        start_idx = max(0, int(start_line) - 1)
+        end_idx = min(len(lines), max(start_idx, int(end_line)))
+        return "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
+
+    def search_project_source(
+        self,
+        pattern: str,
+        *,
+        max_hits: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Regex/substring search across all indexed project files with line numbers."""
+        regex = re.compile(pattern, re.IGNORECASE)
+        hits: list[dict[str, Any]] = []
+        index = self.memory.get("project_source_index") or self.index_project_source()
+
+        for rel_path in sorted(index.keys()):
+            full_path = os.path.join(self.work_dir, rel_path)
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        if regex.search(line):
+                            hits.append({
+                                "path": rel_path,
+                                "line": lineno,
+                                "text": line.rstrip()[:240],
+                            })
+                            if len(hits) >= max_hits:
+                                return hits
+            except OSError:
+                continue
+        return hits
+
+    def project_source_context(self, max_files: int = 25) -> str:
+        """Compact file-map summary for prompts when ORION_PROJECT_SOURCE_CONTEXT=1."""
+        if not self.project_source_context_enabled:
+            return ""
+        index = self.memory.get("project_source_index") or {}
+        if not index:
+            return ""
+        lines = ["Project Source Map (line-indexed):"]
+        for rel_path in sorted(index.keys())[:max_files]:
+            meta = index[rel_path]
+            syms = ", ".join((meta.get("symbols") or [])[:6])
+            suffix = f" [symbols: {syms}]" if syms else ""
+            lines.append(f"- {rel_path} ({meta.get('total_lines', 0)} lines){suffix}")
+        return "\n".join(lines)
 
     def _analyze_module_ast(self, name: str, file_path: str) -> dict[str, Any]:
         with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -745,6 +980,7 @@ class OllamaBrain:
             "lessons_learned": [],
             "validated_components": {},
             "module_knowledge": {},
+            "project_source_index": {},
             "continuous_mode": True,
         }
 
@@ -1187,12 +1423,14 @@ class OllamaBrain:
             if self._sanitize_lesson(str(item))
         ][-10:]
         recent_strikes = (self.memory.get("strikes") or [])[-5:]
+        source_ctx = self.project_source_context()
+        source_line = f"\n{source_ctx}" if source_ctx else ""
         return (
             "Persisted Memory State:\n"
             f"- Active Target: {active}\n"
             f"- Stored Targets: {json.dumps(targets)}\n"
             f"- Learned Strike Lessons: {json.dumps(lessons)}\n"
-            f"- Recent Strikes: {json.dumps(recent_strikes, default=str)}"
+            f"- Recent Strikes: {json.dumps(recent_strikes, default=str)}{source_line}"
         )
 
     def _system_prompt(self) -> str:
