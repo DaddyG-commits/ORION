@@ -1,10 +1,22 @@
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
+_FENCE_RE = re.compile(r"^```(?:python|go)?\s*\n|\n```\s*$", re.IGNORECASE)
+
+
+def _strip_fences(source: str) -> str:
+    cleaned = source.strip()
+    if cleaned.startswith("```"):
+        cleaned = _FENCE_RE.sub("", cleaned)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+    return cleaned.strip()
 
 
 class ComponentValidator:
@@ -28,8 +40,12 @@ class ComponentValidator:
         if not isinstance(source, str) or not source.strip():
             raise ValueError("Generated source is empty.")
 
+        cleaned = _strip_fences(source)
+        if not cleaned:
+            raise ValueError("Generated source is empty after fence cleanup.")
+
         if lang == "python":
-            ast.parse(source)
+            ast.parse(cleaned)
             return "syntax_validated"
 
         if not shutil.which("gofmt"):
@@ -37,7 +53,7 @@ class ComponentValidator:
 
         proc = subprocess.run(
             ["gofmt"],
-            input=source,
+            input=cleaned,
             text=True,
             capture_output=True,
             timeout=15,
@@ -57,7 +73,11 @@ class ComponentValidator:
         if not resolved_source.is_file():
             raise FileNotFoundError(resolved_source)
 
-        mount_spec = f"type=bind,src={resolved_source},dst={destination},readonly"
+        src_str = str(resolved_source)
+        if "," in src_str or "," in destination:
+            raise ValueError("Mount paths cannot contain commas.")
+
+        mount_spec = f"type=bind,src={src_str},dst={destination},readonly"
 
         return [
             "docker",
@@ -98,21 +118,26 @@ class ComponentValidator:
         if not resolved_source.is_file():
             raise FileNotFoundError(resolved_source)
 
-        payload = json.dumps(input_data if input_data is not None else {}, ensure_ascii=False)
+        timeout_sec = max(1, int(timeout))
+        payload = json.dumps(
+            input_data if isinstance(input_data, dict) else {},
+            ensure_ascii=False,
+            default=str,
+        )
 
         if lang == "python":
             wrapper = (
                 "import importlib.util,json,sys;"
-                "s=importlib.util.spec_from_file_location("
-                "'worker','/work/component.py');"
+                "s=importlib.util.spec_from_file_location('worker','/work/component.py');"
+                "assert s is not None and s.loader is not None,'Invalid spec';"
                 "m=importlib.util.module_from_spec(s);"
+                "sys.modules['worker']=m;"
                 "s.loader.exec_module(m);"
                 "f=getattr(m,'run',None);"
                 "assert callable(f),'Component must define run(input_data)';"
                 "r=f(json.load(sys.stdin));"
-                "assert isinstance(r,dict) and len(r)>0,"
-                "'run() must return a non-empty dictionary';"
-                "json.dump(r,sys.stdout)"
+                "assert isinstance(r,dict) and len(r)>0,'run() must return a non-empty dictionary';"
+                "json.dump(r,sys.stdout,default=str)"
             )
             command = self._docker_base(
                 self.PYTHON_IMAGE, resolved_source, "/work/component.py"
@@ -135,16 +160,16 @@ class ComponentValidator:
                 input=payload,
                 text=True,
                 capture_output=True,
-                timeout=timeout,
+                timeout=timeout_sec,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError(
-                f"Component exceeded its {timeout}-second limit."
+                f"Component exceeded its {timeout_sec}-second limit."
             ) from None
 
         if proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip()
+            detail = (proc.stderr or "").strip() or (proc.stdout or "").strip()
             raise RuntimeError(detail or "Component execution failed.")
 
         stdout_clean = (proc.stdout or "").strip()
