@@ -131,7 +131,7 @@ def show_help() -> None:
         "assess <client> <target> <task>",
         "Run a scope-checked red-team web assessment",
     )
-    table.add_row("memory", "Show stored targets, strikes, and learned lessons")
+    table.add_row("memory", "Show stored targets, strikes, feedback, and loot artifacts")
     table.add_row("modules", "List registered components")
     table.add_row("scan", "Discover local Python modules")
     table.add_row("attack <target>", "Execute all available modules/ against a given target")
@@ -273,12 +273,16 @@ def handle(engine: OrionEngine, command: str) -> bool:
                         "targets": mem.get("targets") or [],
                         "lessons_learned": mem.get("lessons_learned") or [],
                         "recent_strikes": (mem.get("strikes") or [])[-10:],
+                        "campaign_state": mem.get("campaign_state") or {},
+                        "module_feedback": mem.get("module_feedback") or {},
+                        "transport_observations": mem.get("transport_observations") or {},
+                        "loot_artifacts": mem.get("loot_artifacts") or [],
                     },
                     indent=2,
                     ensure_ascii=False,
                     default=str,
                 ),
-                title="ORION Memory & Strike Lessons",
+                title="ORION Memory, Feedback & Loot",
                 border_style="magenta",
             )
         )
