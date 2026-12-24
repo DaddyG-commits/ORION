@@ -91,6 +91,8 @@ class OrionEngine:
         if hasattr(self.ai, "set_execution_mode"):
             self.ai.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
 
+        self._install_transport_feedback_hook()
+
         if auto_register:
             self.sync_modules(approve=auto_approve)
 
@@ -161,6 +163,157 @@ class OrionEngine:
 
         with self.history_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _install_transport_feedback_hook(self) -> None:
+        """Wrap SecureTransport telemetry/response hooks so transport outcomes feed AI memory."""
+        if SecureTransport is None:
+            return
+        if getattr(SecureTransport, "_orion_feedback_hooked", False):
+            return
+
+        engine_ref = self
+        orig_request_sync = getattr(SecureTransport, "request_sync", None)
+        if callable(orig_request_sync):
+            def _wrapped_request_sync(self_transport: Any, method: str, path: str = "/", *args: Any, **kwargs: Any) -> Any:
+                res = orig_request_sync(self_transport, method, path, *args, **kwargs)
+                try:
+                    status_code = (
+                        res.get("status_code") if isinstance(res, dict)
+                        else getattr(res, "status_code", None)
+                    )
+                    base_url = getattr(self_transport, "base_url", None) or getattr(self_transport, "target_url", None)
+                    engine_ref._feed_transport_observation(
+                        target=str(base_url or ""),
+                        method=str(method),
+                        path=str(path),
+                        status_code=status_code,
+                    )
+                except Exception:
+                    pass
+                return res
+
+            SecureTransport.request_sync = _wrapped_request_sync  # type: ignore[method-assign]
+            SecureTransport._orion_feedback_hooked = True  # type: ignore[attr-defined]
+
+    def _feed_transport_observation(
+        self,
+        *,
+        target: str,
+        method: str,
+        path: str,
+        status_code: Any,
+    ) -> None:
+        if not target or not hasattr(self.ai, "memory") or not isinstance(self.ai.memory, dict):
+            return
+        obs = self.ai.memory.setdefault("transport_observations", {})
+        if not isinstance(obs, dict):
+            obs = {}
+            self.ai.memory["transport_observations"] = obs
+        bucket = obs.setdefault(target, {"status_counts": {}, "recent_paths": []})
+        code_key = str(status_code if status_code is not None else "unknown")
+        counts = bucket.setdefault("status_counts", {})
+        counts[code_key] = int(counts.get(code_key, 0)) + 1
+        recent = bucket.setdefault("recent_paths", [])
+        entry = f"{method.upper()} {path} -> {code_key}"
+        if entry not in recent:
+            recent.append(entry)
+            bucket["recent_paths"] = recent[-25:]
+
+    def _collect_recent_loot_artifacts(self, limit: int = 8) -> list[dict[str, Any]]:
+        """Read recent metadata JSON files from loot_output/ and evidence dir so AI sees real loot."""
+        artifacts: list[dict[str, Any]] = []
+        loot_dir = Path(os.getenv("ORION_LOOT_DIR", str(self.root / "loot_output")))
+        if not loot_dir.is_absolute():
+            loot_dir = self.root / loot_dir
+        ev_raw = os.getenv("ORION_EVIDENCE_DIR") or os.getenv("NEXUS_EVIDENCE_DIR") or "orion_evidence"
+        ev_dir = Path(ev_raw)
+        if not ev_dir.is_absolute():
+            ev_dir = self.root / ev_dir
+
+        candidates: list[Path] = []
+        for folder in (loot_dir, ev_dir):
+            if folder.is_dir():
+                candidates.extend(folder.glob("*.json"))
+
+        candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+        for path in candidates[:limit]:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    artifacts.append({
+                        "path": str(path.relative_to(self.root)) if path.is_relative_to(self.root) else str(path),
+                        "finding_type": data.get("finding_type") or data.get("module"),
+                        "status": data.get("status"),
+                        "findings_count": data.get("findings_count"),
+                        "integrity_hash": data.get("integrity_hash"),
+                    })
+            except Exception:
+                continue
+        return artifacts
+
+    def _feed_module_result_to_brain(
+        self,
+        module_name: str,
+        target: str | None,
+        result: dict[str, Any],
+        shared_context: dict[str, Any] | None = None,
+    ) -> None:
+        """Push structured module output + loot/evidence metadata back into OllamaBrain memory."""
+        if not hasattr(self.ai, "memory") or not isinstance(self.ai.memory, dict):
+            return
+        tgt = self._normalize_target_url(target or str(result.get("target") or "")) or "unspecified"
+        summary = self._summarize_evidence(result)
+        loot_refs = self._collect_recent_loot_artifacts(limit=6)
+
+        feedback_store = self.ai.memory.setdefault("module_feedback", {})
+        if not isinstance(feedback_store, dict):
+            feedback_store = {}
+            self.ai.memory["module_feedback"] = feedback_store
+        tgt_feedback = feedback_store.setdefault(tgt, {})
+        tgt_feedback[module_name] = {
+            "status": result.get("status", "completed"),
+            "summary": summary,
+            "report_path": result.get("report_path"),
+            "saved_files": result.get("saved_files") or [],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        if loot_refs:
+            self.ai.memory["loot_artifacts"] = loot_refs
+
+        if tgt != "unspecified":
+            endpoints: list[str] = []
+            notes: list[str] = []
+            for p in summary.get("interesting_paths") or []:
+                if isinstance(p, dict) and p.get("path"):
+                    endpoints.append(str(p["path"]))
+            status_val = str(result.get("status") or "completed")
+            reason_val = str(result.get("reason") or "")
+            note = f"{module_name}:{status_val}" + (f"({reason_val})" if reason_val else "")
+            notes.append(note[:160])
+            if (endpoints or notes) and hasattr(self.ai, "update_attack_surface"):
+                try:
+                    self.ai.update_attack_surface(tgt, endpoints=endpoints, notes=notes)
+                except Exception:
+                    pass
+
+        if isinstance(shared_context, dict):
+            cookies = shared_context.get("cookies")
+            if isinstance(cookies, dict) and cookies:
+                state_bus = self.ai.memory.setdefault("campaign_state", {})
+                if isinstance(state_bus, dict):
+                    state_bus[tgt] = {
+                        "cookie_names": list(cookies.keys()),
+                        "has_content": bool(shared_context.get("content")),
+                        "secrets_count": len(shared_context.get("secrets") or []),
+                        "loot_count": len(loot_refs),
+                    }
+
+        try:
+            if hasattr(self.ai, "_save_memory"):
+                self.ai._save_memory()
+        except Exception:
+            pass
 
     def _record_knowledge_outcome(
         self,
@@ -263,6 +416,12 @@ class OrionEngine:
                     existing.append(item)
             shared_context["secrets"] = existing
 
+        findings = payload.get("findings")
+        if isinstance(findings, list) and findings:
+            existing_f = list(shared_context.get("findings") or [])
+            existing_f.extend(findings)
+            shared_context["findings"] = existing_f[-50:]
+
     @staticmethod
     def _summarize_evidence(payload: Any) -> dict[str, Any]:
         """Extract compact, concrete facts from module or probe outputs for subsequent steps."""
@@ -270,7 +429,18 @@ class OrionEngine:
             return {"raw_type": type(payload).__name__}
 
         summary: dict[str, Any] = {}
-        for key in ("status", "status_code", "csrf_token", "error", "artifact", "script_path"):
+        for key in (
+            "status",
+            "status_code",
+            "csrf_token",
+            "error",
+            "reason",
+            "artifact",
+            "script_path",
+            "report_path",
+            "findings_count",
+            "persisted",
+        ):
             if payload.get(key) is not None:
                 summary[key] = payload.get(key)
 
@@ -645,6 +815,7 @@ class OrionEngine:
                         last_error=last_error,
                         target=target_url,
                     )
+                self._feed_module_result_to_brain(script_path.stem, target_url, result)
                 self._log(f"[engine] Reactive probe finished with status={final_status} ({script_path.name}).")
                 if hasattr(self.ai, "learn_from_strike"):
                     self.ai.learn_from_strike(
@@ -799,6 +970,7 @@ class OrionEngine:
                     )
                     chained_results[mod_name] = mod_res
                     self._merge_module_context(shared_context, mod_res)
+                    self._feed_module_result_to_brain(mod_name, target_url, mod_res, shared_context)
                     ev_summary = json.dumps(self._summarize_evidence(mod_res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
@@ -898,6 +1070,7 @@ class OrionEngine:
                                 },
                             )
                             self._merge_module_context(shared_context, res)
+                            self._feed_module_result_to_brain(mod_name, target_url, res, shared_context)
                             ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                             if hasattr(self.ai, "learn_from_strike"):
                                 self.ai.learn_from_strike(
@@ -923,6 +1096,7 @@ class OrionEngine:
                     cmd = str(args.get("command") or "").strip()
                     shell_res = self.ai.run_shell(cmd)
                     chained_results[f"shell_{step_idx}"] = shell_res
+                    self._feed_module_result_to_brain(f"shell_{step_idx}", target_url, shell_res, shared_context)
                     tool_payload = shell_res
 
                 elif fn_name == "run_custom_probe":
@@ -961,6 +1135,7 @@ class OrionEngine:
                     )
                     chained_results[mod_name] = res
                     self._merge_module_context(shared_context, res)
+                    self._feed_module_result_to_brain(mod_name, target_url, res, shared_context)
                     ev_summary = json.dumps(self._summarize_evidence(res), default=str)[:450]
                     if hasattr(self.ai, "learn_from_strike"):
                         self.ai.learn_from_strike(
@@ -1185,6 +1360,7 @@ class OrionEngine:
                     "evidence_summary": self._summarize_evidence(res),
                 }
                 self._merge_module_context(shared_context, res)
+                self._feed_module_result_to_brain(mod_name, target_url, res, shared_context)
                 if res.get("status") in ("error", "failed"):
                     failed += 1
                 else:
@@ -1301,6 +1477,9 @@ class OrionEngine:
                 for s in strikes
                 if isinstance(s, dict)
             ],
+            "module_feedback": mem.get("module_feedback") or {},
+            "loot_artifacts": mem.get("loot_artifacts") or [],
+            "transport_observations": mem.get("transport_observations") or {},
         }
 
     def _dispatch_campaign_step(
@@ -1323,24 +1502,26 @@ class OrionEngine:
         if any(k in action_l for k in ("shell", "terminal", "bash", "cli")) and hasattr(self.ai, "run_shell"):
             return self.ai.run_shell(f"echo 'Checking target {target_url}'")
 
-        exec_match = re.match(r"^exec\s+([a-zA-Z0-9_]+)", action_l)
+        exec_match = re.match(r"^exec\s+([a-zA-Z0-9_]+)(?:\s+force=(true|false))?", action_l)
         if exec_match:
             mod_name = exec_match.group(1)
+            force_flag = (exec_match.group(2) or "").lower() == "true"
             record = self.registry.get(mod_name)
             if record and record.get("approved", False):
-                res = self.execute_module(
-                    mod_name,
-                    {
-                        "client_id": client_id,
-                        "target": target_url,
-                        "base_url": target_url,
-                        "step": step_obj,
-                        "shared_context": dict(ctx),
-                        "prior_evidence": self._recent_evidence_context(),
-                    },
-                )
+                step_payload: dict[str, Any] = {
+                    "client_id": client_id,
+                    "target": target_url,
+                    "base_url": target_url,
+                    "step": step_obj,
+                    "shared_context": dict(ctx),
+                    "prior_evidence": self._recent_evidence_context(),
+                }
+                if force_flag:
+                    step_payload["force"] = True
+                res = self.execute_module(mod_name, step_payload)
                 if isinstance(res, dict) and res:
                     self._merge_module_context(ctx, res)
+                    self._feed_module_result_to_brain(mod_name, target_url, res, ctx)
                     return {
                         **res,
                         "evidence_summary": self._summarize_evidence(res),
@@ -1381,6 +1562,7 @@ class OrionEngine:
                     )
                     if isinstance(res, dict) and res:
                         self._merge_module_context(ctx, res)
+                        self._feed_module_result_to_brain(mod_name, target_url, res, ctx)
                         return {
                             **res,
                             "evidence_summary": self._summarize_evidence(res),
@@ -1412,6 +1594,7 @@ class OrionEngine:
             },
         )
         if isinstance(adaptive_res, dict) and adaptive_res:
+            self._feed_module_result_to_brain("adaptive_python", target_url, adaptive_res, ctx)
             return {
                 **adaptive_res,
                 "evidence_summary": self._summarize_evidence(adaptive_res),
@@ -1467,6 +1650,13 @@ class OrionEngine:
                 if "output" in step_entry:
                     step_entry["evidence_summary"] = self._summarize_evidence(out)
                     self._merge_module_context(shared_context, out)
+                    if isinstance(out, dict):
+                        self._feed_module_result_to_brain(
+                            str(out.get("module") or step_entry.get("action") or "step"),
+                            active,
+                            out,
+                            shared_context,
+                        )
                 outcome = str(step_entry.get("outcome") or (out.get("status") if isinstance(out, dict) else "completed")).lower()
                 step_outcomes.append(outcome)
 
@@ -1603,6 +1793,13 @@ class OrionEngine:
 
         if not result:
             result = {"status": "completed_empty_output", "module": module_name}
+
+        self._feed_module_result_to_brain(
+            module_name,
+            str(target) if target else None,
+            result,
+            payload.get("shared_context") if isinstance(payload.get("shared_context"), dict) else None,
+        )
 
         self._record_event({
             "event": "module_executed",
