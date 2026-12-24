@@ -11,6 +11,7 @@ Features:
 - Success/failure-based reinforcement.
 - Adaptive rule confidence.
 - Validated component memory with bounded LRU/oldest eviction.
+- Line-indexed project source chunk/symbol memory support.
 - Recency-aware retrieval.
 - Duplicate detection.
 - Feedback-driven learning.
@@ -49,6 +50,7 @@ class OrionKnowledgeStore:
       2. Repairs that resolve those errors.
       3. Components that pass validation.
       4. Feedback about retrieved knowledge.
+      5. Line-indexed project source snapshots (optional).
 
     The caller is responsible for determining whether a
     component actually passed validation.
@@ -57,6 +59,7 @@ class OrionKnowledgeStore:
     VERSION = 2
     MAX_RULES = 1000
     MAX_COMPONENTS = 500
+    MAX_SOURCE_CHUNKS = 2000
     MAX_CODE_EXCERPT = 4000
 
     TOKEN_RE = _TOKEN_RE
@@ -135,9 +138,11 @@ class OrionKnowledgeStore:
 
         self.rules_path = self.store_dir / "distilled_rules.json"
         self.components_path = self.store_dir / "validated_components.json"
+        self.source_chunks_path = self.store_dir / "project_source_chunks.json"
 
         self.rules = self._load_rules(self.rules_path)
         self.components = self._load_components(self.components_path)
+        self.source_chunks = self._load_source_chunks(self.source_chunks_path)
 
         self._migrate()
 
@@ -227,6 +232,26 @@ class OrionKnowledgeStore:
             pass
         return {}
 
+    @staticmethod
+    def _load_source_chunks(path: Path) -> dict[str, dict[str, Any]]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and "chunks" in data
+                and isinstance(data["chunks"], dict)
+            ):
+                data = data["chunks"]
+            if isinstance(data, dict):
+                return {
+                    str(key): value
+                    for key, value in data.items()
+                    if isinstance(value, dict)
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
     def _atomic_write(self, target: Path, payload: Any) -> None:
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target.stem}-",
@@ -270,10 +295,29 @@ class OrionKnowledgeStore:
         for key in ranked_keys[:overflow]:
             self.components.pop(key, None)
 
+    def _evict_source_chunks_if_needed(self) -> None:
+        max_allowed = max(0, int(self.MAX_SOURCE_CHUNKS))
+        if len(self.source_chunks) <= max_allowed:
+            return
+        if max_allowed == 0:
+            self.source_chunks.clear()
+            return
+
+        ranked_keys = sorted(
+            self.source_chunks.keys(),
+            key=lambda k: self._timestamp(
+                self.source_chunks[k].get("indexed_at")
+            ).timestamp(),
+        )
+        overflow = len(self.source_chunks) - max_allowed
+        for key in ranked_keys[:overflow]:
+            self.source_chunks.pop(key, None)
+
     def _save(self) -> None:
         with self.lock:
             self.rules = self.rules[-max(0, int(self.MAX_RULES)):]
             self._evict_components_if_needed()
+            self._evict_source_chunks_if_needed()
 
             self._atomic_write(
                 self.rules_path,
@@ -283,6 +327,11 @@ class OrionKnowledgeStore:
                 self.components_path,
                 {"version": self.VERSION, "components": self.components},
             )
+            if self.source_chunks or self.source_chunks_path.exists():
+                self._atomic_write(
+                    self.source_chunks_path,
+                    {"version": self.VERSION, "chunks": self.source_chunks},
+                )
 
     def _migrate(self) -> None:
         """Accept both legacy list/dict files and versioned v2 files."""
@@ -293,6 +342,10 @@ class OrionKnowledgeStore:
                 nested = self.components.get("components")
                 if isinstance(nested, dict):
                     self.components = nested
+            if isinstance(self.source_chunks, dict) and "chunks" in self.source_chunks:
+                nested_chunks = self.source_chunks.get("chunks")
+                if isinstance(nested_chunks, dict):
+                    self.source_chunks = nested_chunks
 
             for rule in self.rules:
                 rule.setdefault("hits", 1)
@@ -408,6 +461,61 @@ class OrionKnowledgeStore:
             self.components[key] = entry
             self._save()
             return entry
+
+    # --------------------------------------------------
+    # LEARNING: LINE-INDEXED PROJECT SOURCE CHUNKS
+    # --------------------------------------------------
+
+    def record_source_chunk(
+        self,
+        *,
+        path: str,
+        start_line: int,
+        end_line: int,
+        content: str,
+        sha256: str = "",
+    ) -> dict[str, Any]:
+        """Store a line-numbered project source chunk for fast recall."""
+        rel_path = str(path or "").strip().replace("\\", "/")
+        if not rel_path:
+            raise ValueError("Source chunk path is required.")
+
+        s_line = max(1, int(start_line))
+        e_line = max(s_line, int(end_line))
+        digest = str(sha256 or "").strip() or hashlib.sha256(
+            (content or "").encode("utf-8")
+        ).hexdigest()
+        key = f"{rel_path}:{s_line}-{e_line}"
+
+        with self.lock:
+            entry = {
+                "path": rel_path,
+                "start_line": s_line,
+                "end_line": e_line,
+                "sha256": digest,
+                "tags": self._infer_tags(f"{rel_path} {(content or '')[:1000]}"),
+                "content": str(content or "")[:self.MAX_CODE_EXCERPT],
+                "indexed_at": self._now(),
+            }
+            self.source_chunks[key] = entry
+            self._save()
+            return entry
+
+    def prune_stale_source_chunks(self, active_paths: set[str]) -> int:
+        """Remove indexed chunks whose relative file paths no longer exist."""
+        normalized = {p.replace("\\", "/") for p in active_paths}
+        removed = 0
+        with self.lock:
+            stale_keys = [
+                k for k, v in self.source_chunks.items()
+                if str(v.get("path", "")).replace("\\", "/") not in normalized
+            ]
+            for key in stale_keys:
+                self.source_chunks.pop(key, None)
+                removed += 1
+            if removed:
+                self._save()
+        return removed
 
     # --------------------------------------------------
     # ADAPTIVE FEEDBACK
@@ -683,6 +791,7 @@ class OrionKnowledgeStore:
                 "version": self.VERSION,
                 "total_rules": len(self.rules),
                 "total_components": len(self.components),
+                "total_source_chunks": len(self.source_chunks),
                 "total_rule_hits": sum(int(r.get("hits", 0)) for r in self.rules),
                 "rule_feedback": {
                     "successes": total_rule_successes,
@@ -705,4 +814,5 @@ class OrionKnowledgeStore:
                 "exported_at": self._now(),
                 "rules": copy.deepcopy(self.rules),
                 "components": copy.deepcopy(self.components),
+                "source_chunks": copy.deepcopy(self.source_chunks),
             }
