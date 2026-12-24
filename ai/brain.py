@@ -454,6 +454,19 @@ class OllamaBrain:
         self.plan_max_tokens = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1536"))
         self.code_max_tokens = int(os.getenv("ORION_CODE_MAX_TOKENS", "3072"))
         self.max_step_retries = int(os.getenv("ORION_MAX_STEP_RETRIES", "3"))
+        self.ensure_all_modules = os.getenv("ORION_ENSURE_ALL_19_MODULES", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self.run_custom_scripts_enabled = os.getenv("ORION_RUN_CUSTOM_SCRIPTS", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self.max_campaign_steps = int(os.getenv("ORION_MAX_CAMPAIGN_STEPS", "48"))
         self.shell_timeout = float(os.getenv("ORION_SHELL_TIMEOUT", "60"))
         self.module_read_max_chars = int(os.getenv("ORION_MODULE_READ_MAX_CHARS", "8000"))
         self.work_dir = os.getenv(
@@ -923,7 +936,7 @@ class OllamaBrain:
         strikes.append(entry)
         self.memory["strikes"] = strikes[-200:]
 
-        if outcome == "completed" and cleaned_learned:
+        if outcome in {"completed", "skipped"} and cleaned_learned:
             lessons: list[str] = list(self.memory.get("lessons_learned") or [])
             lesson_item = f"[{safe_target} | {action}] {cleaned_learned}"
             if lesson_item not in lessons:
@@ -1126,12 +1139,28 @@ class OllamaBrain:
     def _fallback_plan(self, task: str, reason: str = "") -> dict[str, Any]:
         active = self.memory.get("active_target") or "target"
         self._log(f"[orion plan] Using fallback structured plan for '{active}' ({reason}).")
+        all_mods = [m["name"] for m in self.get_registered_modules()]
+        steps = [
+            {
+                "step": idx,
+                "action": f"exec {mod_name}",
+                "purpose": f"Execute registered module {mod_name} against {active}.",
+            }
+            for idx, mod_name in enumerate(all_mods, start=1)
+        ]
+        if not steps:
+            steps = [
+                {
+                    "step": 1,
+                    "action": f"Run transport and api_fuzzer modules to map attack surface for {active}",
+                    "purpose": "Identify exposed routes, authentication boundaries, and hardening gaps.",
+                },
+            ]
         return {
             "summary": task,
             "existing_modules_to_use": [
-                {"name": "transport", "purpose": "Fetch headers, redirects, and cookie formats."},
-                {"name": "api_fuzzer", "purpose": "Enumerate exposed endpoints and HTTP methods."},
-                {"name": "live_login_verifier", "purpose": "Verify auth redirects and session state."},
+                {"name": m["name"], "purpose": m["ability"]}
+                for m in self.get_registered_modules()
             ],
             "bottlenecks": [
                 {
@@ -1140,23 +1169,7 @@ class OllamaBrain:
                     "reason": reason or "Model output required fallback plan structure.",
                 }
             ],
-            "steps": [
-                {
-                    "step": 1,
-                    "action": f"Run transport and api_fuzzer modules to map attack surface for {active}",
-                    "purpose": "Identify exposed routes, authentication boundaries, and hardening gaps.",
-                },
-                {
-                    "step": 2,
-                    "action": f"Run live_login_verifier and session_pool checks on {active}",
-                    "purpose": "Audit transport security, cookie attributes, and access controls.",
-                },
-                {
-                    "step": 3,
-                    "action": f"Run privilege_escalator and loot_logger to verify protected routes on {active}",
-                    "purpose": "Confirm whether protected routes enforce authentication or redirect to login.",
-                },
-            ],
+            "steps": steps,
             "components_needed": [],
             "validation": [
                 "Confirm reproducible evidence (status code, redirect target, response body) for any finding.",
@@ -1428,7 +1441,7 @@ Analyze this task:
 {task}
 {kb_section}
 Ground steps in observable HTTP responses, redirects, and actual cookie/token formats rather than unverified JWT assumptions.
-Reuse registered modules from the system prompt first. Leave `components_needed` empty (`[]`) whenever existing registered modules can handle the task.
+Reuse registered modules from the system prompt first (do not stop after only a few modules). Leave `components_needed` empty (`[]`) whenever existing registered modules can handle the task, or include custom scripts when gaps remain.
 Return a single valid JSON object only with these exact keys:
 {{
   "summary": "objective",
@@ -1649,6 +1662,143 @@ Rules:
             return json.dumps(trimmed, default=str)[:320]
         return str(step_output or "")[:320]
 
+    @staticmethod
+    def _normalize_step_outcome(step_output: Any) -> str:
+        if isinstance(step_output, dict):
+            raw_status = str(step_output.get("status") or "").strip().lower()
+            if raw_status in {"skipped", "skip"}:
+                return "skipped"
+            if raw_status in {"error", "failed", "failure", "timeout"}:
+                return "failed"
+            if raw_status:
+                return raw_status
+            return "completed" if step_output else "completed_empty_output"
+        if step_output is None:
+            return "completed_empty_output"
+        return "completed"
+
+    @staticmethod
+    def _is_non_retryable_error(exc: Exception) -> bool:
+        return isinstance(exc, (ModuleNotFoundError, ImportError, PermissionError))
+
+    def _discover_custom_scripts(self) -> list[str]:
+        """Find custom executable/Python scripts in work_dir/scripts or work_dir/custom_scripts."""
+        discovered: list[str] = []
+        for folder in ("scripts", "custom_scripts"):
+            full_dir = os.path.join(self.work_dir, folder)
+            if not os.path.isdir(full_dir):
+                continue
+            for entry in sorted(os.listdir(full_dir)):
+                if entry.startswith("__"):
+                    continue
+                if entry.endswith((".py", ".sh")):
+                    discovered.append(os.path.join(folder, entry))
+        return discovered
+
+    def _expand_campaign_steps(
+        self,
+        steps: list[Any],
+        plan_data: dict[str, Any],
+        active_target: str,
+    ) -> list[dict[str, Any]]:
+        """Ensure the campaign covers all 19 registered modules and custom scripts without stopping early."""
+        normalized: list[dict[str, Any]] = []
+        covered_modules: set[str] = set()
+
+        for idx, step_obj in enumerate(steps, start=1):
+            step_dict = (
+                dict(step_obj)
+                if isinstance(step_obj, dict)
+                else {"step": idx, "action": str(step_obj), "purpose": ""}
+            )
+            step_dict.setdefault("step", idx)
+            action = str(step_dict.get("action", f"Step {idx}"))
+            parts = action.strip().split()
+            if len(parts) >= 2 and parts[0].lower() == "exec":
+                covered_modules.add(parts[1].strip())
+            normalized.append(step_dict)
+
+        if self.ensure_all_modules:
+            registered_names = [m["name"] for m in self.get_registered_modules()]
+            for mod_name in registered_names:
+                if mod_name not in covered_modules:
+                    covered_modules.add(mod_name)
+                    normalized.append(
+                        {
+                            "step": len(normalized) + 1,
+                            "action": f"exec {mod_name}",
+                            "purpose": f"Full-coverage sweep of registered module {mod_name} on {active_target}.",
+                        }
+                    )
+
+        if self.run_custom_scripts_enabled:
+            seen_actions = {str(s.get("action", "")).strip() for s in normalized}
+            for script_rel in self._discover_custom_scripts():
+                cmd_action = (
+                    f"shell python3 {script_rel} {active_target}"
+                    if script_rel.endswith(".py")
+                    else f"shell bash {script_rel} {active_target}"
+                )
+                if cmd_action not in seen_actions:
+                    seen_actions.add(cmd_action)
+                    normalized.append(
+                        {
+                            "step": len(normalized) + 1,
+                            "action": cmd_action,
+                            "purpose": f"Execute custom script {script_rel} against {active_target}.",
+                        }
+                    )
+
+            for comp in plan_data.get("components_needed") or []:
+                if not isinstance(comp, dict):
+                    continue
+                comp_name = str(comp.get("name") or "").strip()
+                lang = str(comp.get("language") or "python").strip().lower()
+                purpose = str(comp.get("purpose") or f"Custom {lang} script for {active_target}")
+                if comp_name:
+                    action_str = f"custom_script:{lang}:{comp_name}"
+                    if action_str not in seen_actions:
+                        seen_actions.add(action_str)
+                        normalized.append(
+                            {
+                                "step": len(normalized) + 1,
+                                "action": action_str,
+                                "purpose": purpose,
+                                "component_name": comp_name,
+                                "language": lang,
+                            }
+                        )
+
+        return normalized[: max(1, self.max_campaign_steps)]
+
+    def _execute_custom_script_step(self, step_dict: dict[str, Any], active_target: str) -> dict[str, Any]:
+        action = str(step_dict.get("action") or "")
+        if action.startswith("shell "):
+            cmd = action[len("shell "):].strip()
+            return self.run_shell(cmd)
+
+        comp_name = str(step_dict.get("component_name") or "custom_worker").strip()
+        lang = str(step_dict.get("language") or "python").strip().lower()
+        purpose = str(step_dict.get("purpose") or f"Run custom assessment script for {active_target}")
+        code = self.generate_code(
+            task=f"{purpose} (Target: {active_target})",
+            language=lang,
+            component_name=comp_name,
+        )
+        suffix = ".go" if lang == "go" else ".py"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False, encoding="utf-8") as tmp:
+            tmp.write(code)
+            tmp_path = tmp.name
+        try:
+            if lang == "go":
+                return self.run_shell(f"go run {tmp_path}")
+            return self.run_shell(f"python3 {tmp_path} {active_target}")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
     def run_continuous_campaign(
         self,
         task: str,
@@ -1666,7 +1816,9 @@ Rules:
         active = self.memory.get("active_target") or (target_list[0] if target_list else "unspecified")
         self._log(f"[orion campaign] Starting continuous plan for target={active}")
         plan_data = self.plan(f"{task} (Target: {active})")
-        steps = plan_data.get("steps") or []
+        raw_steps = plan_data.get("steps") or []
+        steps = self._expand_campaign_steps(raw_steps, plan_data, active)
+        plan_data["steps"] = steps
 
         results: list[dict[str, Any]] = []
         for idx, step_obj in enumerate(steps, start=1):
@@ -1687,38 +1839,40 @@ Rules:
                 attempt += 1
                 try:
                     self._log(f"[orion step {step_num}] Attempt {attempt}/{self.max_step_retries}: {action}")
-                    if callable(step_executor):
+                    if action.startswith(("shell ", "custom_script:")):
+                        step_output = self._execute_custom_script_step(step_dict, active)
+                    elif callable(step_executor):
                         step_output = step_executor(step_dict, active)
-                        has_output = (
-                            isinstance(step_output, dict) and bool(step_output)
-                        ) or (
-                            not isinstance(step_output, dict) and step_output is not None
-                        )
-                        if has_output:
-                            outcome = "completed"
-                            self.log_step_progress(step_num, status="completed", notes=f"{action} ({purpose})".strip())
-                            break
-                        outcome = "completed_empty_output"
-                        self.adapt_strategy_after_strike(
-                            active,
-                            failed_approach=action,
-                            lesson="Step executor returned empty/null output.",
-                        )
                     else:
-                        outcome = "completed"
-                        self.log_step_progress(step_num, status="completed", notes=f"{action} ({purpose})".strip())
+                        step_output = {"status": "completed", "note": "no_executor"}
+
+                    has_output = (
+                        isinstance(step_output, dict) and bool(step_output)
+                    ) or (
+                        not isinstance(step_output, dict) and step_output is not None
+                    )
+                    if has_output:
+                        outcome = self._normalize_step_outcome(step_output)
+                        self.log_step_progress(step_num, status=outcome, notes=f"{action} ({purpose})".strip())
                         break
+                    outcome = "completed_empty_output"
+                    self.adapt_strategy_after_strike(
+                        active,
+                        failed_approach=action,
+                        lesson="Step executor returned empty/null output.",
+                    )
                 except Exception as exc:
-                    outcome = f"retry_after_error:{exc}"
+                    outcome = f"failed:{exc}" if self._is_non_retryable_error(exc) else f"retry_after_error:{exc}"
                     self.adapt_strategy_after_strike(
                         active,
                         failed_approach=action,
                         lesson=str(exc),
                     )
-                    if attempt >= self.max_step_retries:
+                    if self._is_non_retryable_error(exc) or attempt >= self.max_step_retries:
                         self.log_step_progress(step_num, status="failed", notes=str(exc))
+                        break
 
-            out_summary = self._compact_step_output(step_output) if outcome == "completed" else ""
+            out_summary = self._compact_step_output(step_output) if outcome in {"completed", "skipped"} else ""
             learned_text = f"{purpose} | output: {out_summary}".strip(" |") if out_summary else purpose
             strike = self.record_strike(
                 target=active,
@@ -1739,4 +1893,5 @@ Rules:
             "objective": task,
             "plan": plan_data,
             "completed_steps": results,
+            "status": "completed",
         }
