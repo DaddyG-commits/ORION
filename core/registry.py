@@ -63,19 +63,8 @@ class ModuleRegistry:
                 pass
             raise
 
-    def list_modules(self) -> list[dict[str, Any]]:
-        modules: list[dict[str, Any]] = []
-        for name, record in self._read().items():
-            rec = dict(record) if isinstance(record, dict) else {}
-            meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
-            sha = rec.get("sha256") or meta.get("sha256")
-            if sha and "sha256" not in rec:
-                rec["sha256"] = sha
-            modules.append({"name": name, **rec})
-        return modules
-
-    def get(self, name: str) -> dict[str, Any] | None:
-        record = self._read().get(name)
+    @staticmethod
+    def _normalize_record(record: Any) -> dict[str, Any] | None:
         if not isinstance(record, dict):
             return None
         out = dict(record)
@@ -84,6 +73,18 @@ class ModuleRegistry:
         if sha and "sha256" not in out:
             out["sha256"] = sha
         return out
+
+    def list_modules(self) -> list[dict[str, Any]]:
+        modules: list[dict[str, Any]] = []
+        for name, record in self._read().items():
+            rec = self._normalize_record(record)
+            if rec is None:
+                continue
+            modules.append({"name": name, **rec})
+        return modules
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        return self._normalize_record(self._read().get(name))
 
     def register(
         self,
@@ -123,7 +124,8 @@ class ModuleRegistry:
             resolved_version = 1
 
         prev_status = previous.get("status")
-        if approved:
+        is_approved = bool(approved or prev_status == "integrated")
+        if is_approved:
             resolved_status = "integrated" if prev_status == "integrated" else "approved"
         else:
             resolved_status = prev_status if prev_status in self.ALLOWED_STATUSES else "generated"
@@ -135,17 +137,15 @@ class ModuleRegistry:
             or "python"
         )
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         record: dict[str, Any] = {
-            "source": source,
-            "approved": bool(approved or prev_status == "integrated"),
+            "source": str(source),
+            "approved": is_approved,
             "status": resolved_status,
             "language": resolved_language,
             "version": resolved_version,
-            "created_at": previous.get(
-                "created_at",
-                datetime.now(timezone.utc).isoformat(),
-            ),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": previous.get("created_at") or now_iso,
+            "updated_at": now_iso,
             "metadata": merged_meta,
         }
         if resolved_sha:
@@ -155,12 +155,16 @@ class ModuleRegistry:
         self._write(data)
 
     def approve(self, name: str) -> None:
-        if self.get(name) is None:
+        data = self._read()
+        current = data.get(name)
+        if not isinstance(current, dict):
             return
-        current = self.get(name) or {}
         if current.get("status") == "integrated":
             return
-        self.update_status(name, "approved")
+        current["status"] = "approved"
+        current["approved"] = True
+        current["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self._write(data)
 
     def unregister(self, name: str) -> bool:
         data = self._read()
@@ -175,7 +179,7 @@ class ModuleRegistry:
             raise ValueError(f"Unsupported component status: {status}")
 
         data = self._read()
-        if name not in data:
+        if name not in data or not isinstance(data[name], dict):
             raise KeyError(f"Unknown component: {name}")
 
         data[name]["status"] = status
