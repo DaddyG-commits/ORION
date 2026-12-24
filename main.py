@@ -309,18 +309,15 @@ def handle(engine: OrionEngine, command: str) -> bool:
             console.print("[yellow]Usage: campaign <task>[/yellow]")
             return True
 
-        detected_targets = (
-            engine.ai.extract_and_store_targets(task)
-            if hasattr(engine.ai, "extract_and_store_targets")
-            else []
-        )
+        current_active = _active_target(engine)
+        detected_targets = [current_active] if current_active != "none" else []
         _show_target_bar(engine, "Continuous Campaign")
         campaign_res = _execute_campaign_workflow(engine, task, detected_targets)
         _render_campaign_summary(campaign_res)
 
         res_status = str(campaign_res.get("status") or "completed")
         border = _status_style(res_status)
-        _show_target_bar(engine)
+        _show_target_bar(engine, res_status.capitalize())
         console.print(
             Panel(
                 json.dumps(campaign_res, indent=2, ensure_ascii=False, default=str),
@@ -493,6 +490,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
 
         chained = report.get("chained_modules") or {}
         reactive_probe = report.get("reactive_probe")
+        probe_history = report.get("probe_history") or []
         custom_script = report.get("custom_script")
         analysis = report.get("analysis")
 
@@ -520,7 +518,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
             )
         )
 
-        if chained or custom_script or reactive_probe:
+        if chained or custom_script or reactive_probe or probe_history:
             console.print(
                 Panel(
                     json.dumps(
@@ -539,6 +537,8 @@ def handle(engine: OrionEngine, command: str) -> bool:
                                 for k, v in chained.items()
                             },
                             "custom_script": custom_script,
+                            "probe_cycles": len(probe_history),
+                            "probe_history": probe_history,
                             "reactive_probe": reactive_probe,
                         },
                         indent=2,
