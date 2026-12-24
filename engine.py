@@ -695,6 +695,7 @@ class OrionEngine:
         task: str,
         report: dict[str, Any],
         chained_results: dict[str, Any],
+        probe_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         interesting_paths: list[dict[str, Any]] = []
         for row in (chained_results.get("stealth_ops") or {}).get("results") or []:
@@ -708,7 +709,7 @@ class OrionEngine:
         sess_obj = sess_res.get("session") or {}
         cookies = sess_obj.get("cookies") or {}
 
-        return {
+        digest: dict[str, Any] = {
             "target": target_url,
             "task": task,
             "status_code": report.get("status_code"),
@@ -719,6 +720,68 @@ class OrionEngine:
             "has_csrf_token": bool(sess_res.get("csrf_token")),
             "interesting_paths": interesting_paths,
         }
+        if isinstance(probe_result, dict) and probe_result:
+            digest["previous_probe"] = {
+                "status": probe_result.get("status"),
+                "script_path": probe_result.get("script_path"),
+                "error": probe_result.get("error"),
+                "output_summary": self._summarize_evidence(probe_result),
+            }
+        return digest
+
+    def _has_verified_findings(
+        self,
+        chained_results: dict[str, Any],
+        probe_result: dict[str, Any] | None,
+    ) -> bool:
+        """Check whether modules or custom probes produced concrete findings rather than surface/error output."""
+        for res in chained_results.values():
+            if not isinstance(res, dict):
+                continue
+            status = str(res.get("status") or "").lower()
+            if status in {"error", "failed", "skipped", "blocked", "skipped_codegen"}:
+                continue
+            if int(res.get("findings_count") or 0) > 0:
+                return True
+            if isinstance(res.get("findings"), list) and res["findings"]:
+                return True
+            if res.get("csrf_token"):
+                return True
+
+        if isinstance(probe_result, dict):
+            p_status = str(probe_result.get("status") or "").lower()
+            out = probe_result.get("output")
+            if p_status == "completed" and isinstance(out, dict) and out:
+                if int(out.get("findings_count") or 0) > 0 or bool(out.get("findings")) or bool(out.get("verified")):
+                    return True
+        return False
+
+    def _needs_custom_escalation(
+        self,
+        report: dict[str, Any],
+        chained_results: dict[str, Any],
+        probe_result: dict[str, Any] | None,
+    ) -> bool:
+        """Decide whether to escalate into custom probe/script generation after modules finish."""
+        if probe_result is None:
+            return True
+        p_status = str(probe_result.get("status") or "").lower()
+        if p_status in {"failed", "error", "blocked", "skipped"}:
+            return True
+        if self._has_verified_findings(chained_results, probe_result):
+            return False
+        missing_headers = report.get("security_headers_missing") or []
+        if report.get("status_code") == 200 or missing_headers:
+            return True
+        return False
+
+    @staticmethod
+    def _max_probe_cycles() -> int:
+        raw = os.getenv("ORION_MAX_PROBE_CYCLES", "2").strip()
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            return 2
 
     def _run_reactive_probe(
         self,
@@ -995,9 +1058,6 @@ class OrionEngine:
                         )
                     if hasattr(self.ai, "log_step_progress"):
                         self.ai.log_step_progress(step_idx, status="continued_after_error", notes=str(exc))
-            if not self._has_successful_module_output(chained_results):
-                digest = self._build_finding_digest(target_url, task, report, chained_results)
-                probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
             return chained_results, probe_result
 
         messages: list[dict[str, Any]] = [
@@ -1102,7 +1162,7 @@ class OrionEngine:
                 elif fn_name == "run_custom_probe":
                     focus = str(args.get("focus") or task).strip()
                     digest = self._build_finding_digest(
-                        target_url, f"{task} | focus: {focus}", report, chained_results
+                        target_url, f"{task} | focus: {focus}", report, chained_results, probe_result
                     )
                     probe_result = self._run_reactive_probe(
                         client_id, target_url, f"{task} | focus: {focus}", digest, max_repairs=2
@@ -1157,10 +1217,6 @@ class OrionEngine:
                             lesson=str(exc),
                         )
 
-        if probe_result is None and not self._has_successful_module_output(chained_results):
-            digest = self._build_finding_digest(target_url, task, report, chained_results)
-            probe_result = self._run_reactive_probe(client_id, target_url, task, digest, max_repairs=2)
-
         return chained_results, probe_result
 
     def _synthesize_assessment_analysis(
@@ -1173,7 +1229,7 @@ class OrionEngine:
         probe_result: dict[str, Any] | None,
     ) -> str:
         self._log(f"[engine] Synthesizing assessment summary for {target_url}...")
-        digest = self._build_finding_digest(target_url, task, report, chained_results)
+        digest = self._build_finding_digest(target_url, task, report, chained_results, probe_result)
         context = {
             "client_id": client_id,
             "digest": digest,
@@ -1220,8 +1276,9 @@ class OrionEngine:
         chain_modules: bool = True,
         generate_script: bool = True,
         analyze: bool = True,
+        max_probe_cycles: int | None = None,
     ) -> dict[str, Any]:
-        """Run a scope-checked red-team assessment, chain modules, and run a reactive probe."""
+        """Run a scope-checked red-team assessment, chain modules, and escalate to reactive probes."""
         self._log(f"[engine] Assessing target '{target}' for client '{client_id}'...")
         if not self.authorize_client_domain(client_id, target):
             self._record_event({
@@ -1267,11 +1324,33 @@ class OrionEngine:
                 client_id, target_url, task, report
             )
 
-        if generate_script and probe_result is None and not self._has_successful_module_output(chained_results):
-            digest = self._build_finding_digest(target_url, task, report, chained_results)
-            probe_result = self._run_reactive_probe(
-                client_id, target_url, task, digest, max_repairs=2
-            )
+        cycle_budget = max_probe_cycles if max_probe_cycles is not None else self._max_probe_cycles()
+        probe_history: list[dict[str, Any]] = []
+        if generate_script:
+            for cycle in range(1, max(1, cycle_budget) + 1):
+                if not self._needs_custom_escalation(report, chained_results, probe_result):
+                    break
+                digest = self._build_finding_digest(
+                    target_url,
+                    f"{task} (escalation cycle {cycle})",
+                    report,
+                    chained_results,
+                    probe_result,
+                )
+                self._log(f"[engine] Escalating to custom probe cycle {cycle}/{cycle_budget} for {target_url}...")
+                probe_result = self._run_reactive_probe(
+                    client_id,
+                    target_url,
+                    f"{task} | verification cycle {cycle}",
+                    digest,
+                    max_repairs=2,
+                )
+                probe_history.append({
+                    "cycle": cycle,
+                    "status": probe_result.get("status"),
+                    "script_path": probe_result.get("script_path"),
+                    "summary": self._summarize_evidence(probe_result),
+                })
 
         custom_script_rel = (probe_result or {}).get("script_path")
         analysis = (
@@ -1292,6 +1371,7 @@ class OrionEngine:
             "task": task,
             "chained_modules": chained_results,
             "reactive_probe": probe_result,
+            "probe_history": probe_history,
             "custom_script": custom_script_rel,
             "analysis": analysis,
         }
@@ -1310,6 +1390,7 @@ class OrionEngine:
             "target": report.get("target", target),
             "chained_modules": list(chained_results.keys()),
             "custom_script": custom_script_rel,
+            "probe_cycles": len(probe_history),
             "report": enriched_report,
         })
         self._log(f"[engine] Assessment completed for {target_url}.")
@@ -1409,15 +1490,11 @@ class OrionEngine:
 
         try:
             response = self.ai.ask(task)
-            if hasattr(self.ai, "extract_and_store_targets"):
-                self.ai.extract_and_store_targets(response)
-
             self._record_event({
                 "event": "task_response",
                 "task": task,
                 "status": "completed",
             })
-
             return response
 
         except Exception as exc:
@@ -1533,8 +1610,9 @@ class OrionEngine:
                 target=active_target,
                 task=purpose_raw or action_raw,
                 chain_modules=True,
-                generate_script=False,
+                generate_script=True,
                 analyze=False,
+                max_probe_cycles=1,
             )
 
         candidates: list[str] = []
@@ -1644,19 +1722,17 @@ class OrionEngine:
 
         steps = campaign_res.get("completed_steps") or []
         step_outcomes: list[str] = []
-        for step_entry in steps:
+        step_outputs_map: dict[str, Any] = {}
+        for idx, step_entry in enumerate(steps):
             if isinstance(step_entry, dict):
                 out = step_entry.get("output")
                 if "output" in step_entry:
                     step_entry["evidence_summary"] = self._summarize_evidence(out)
                     self._merge_module_context(shared_context, out)
                     if isinstance(out, dict):
-                        self._feed_module_result_to_brain(
-                            str(out.get("module") or step_entry.get("action") or "step"),
-                            active,
-                            out,
-                            shared_context,
-                        )
+                        mod_key = str(out.get("module") or step_entry.get("action") or f"step_{idx}")
+                        step_outputs_map[mod_key] = out
+                        self._feed_module_result_to_brain(mod_key, active, out, shared_context)
                 outcome = str(step_entry.get("outcome") or (out.get("status") if isinstance(out, dict) else "completed")).lower()
                 step_outcomes.append(outcome)
 
@@ -1689,6 +1765,29 @@ class OrionEngine:
                     })
                 except Exception as exc:
                     self._log(f"[engine] Component '{comp_name}' generation skipped/failed: {exc}")
+
+        if not generated_components and active != "unspecified" and not self._has_verified_findings(step_outputs_map, None):
+            try:
+                self._log(f"[engine] Campaign escalation: running adaptive verification probe for {active}...")
+                esc_out = self.run_adaptive(
+                    task=f"Verify and probe remaining attack surface for {active}: {task}",
+                    language="python",
+                    input_data={
+                        "target": active,
+                        "shared_context": dict(shared_context),
+                        "prior_evidence": self._recent_evidence_context(),
+                    },
+                )
+                generated_components.append({
+                    "name": "campaign_escalation_probe",
+                    "language": "python",
+                    "artifact": esc_out.get("artifact"),
+                    "status": esc_out.get("status"),
+                    "evidence_summary": self._summarize_evidence(esc_out),
+                })
+                self._feed_module_result_to_brain("campaign_escalation_probe", active, esc_out, shared_context)
+            except Exception as exc:
+                self._log(f"[engine] Campaign escalation probe failed: {exc}")
 
         if generated_components:
             campaign_res["generated_components"] = generated_components
