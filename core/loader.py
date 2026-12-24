@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -47,8 +48,9 @@ class SafeModuleLoader:
                 f"Module must be a local Python file in {self.module_dir}."
             )
 
+        spec_name = f"orion_module_{safe_name}"
         spec = importlib.util.spec_from_file_location(
-            f"orion_module_{safe_name}",
+            spec_name,
             path,
         )
 
@@ -56,7 +58,16 @@ class SafeModuleLoader:
             raise ImportError(f"Cannot load module: {safe_name}")
 
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        previous = sys.modules.get(spec_name)
+        sys.modules[spec_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            if previous is None:
+                sys.modules.pop(spec_name, None)
+            else:
+                sys.modules[spec_name] = previous
+            raise
         return module
 
     def discover(self, modules_dir: Path | str | None = None) -> list[str]:
@@ -85,4 +96,6 @@ class SafeModuleLoader:
             )
 
         result = runner(payload)
+        if result is None:
+            return {"status": "error", "module": module_name, "error": "module run() returned None"}
         return result if isinstance(result, dict) else {"result": result}
