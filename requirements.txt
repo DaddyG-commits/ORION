@@ -6,11 +6,16 @@
 rich>=13.7,<15
 typer>=0.12,<1
 click>=8.1,<9
+prompt-toolkit>=3.0,<4
 
-# HTTP and API communication
+# AI brain and LLM integration
+ollama>=0.3,<1
+
+# HTTP, WebSocket, and API communication
 requests>=2.31,<3
 httpx>=0.27,<1
 aiohttp>=3.9,<4
+websockets>=12,<15
 
 # HTML parsing and web analysis
 beautifulsoup4>=4.12,<5
@@ -21,15 +26,23 @@ soupsieve>=2.5,<3
 # Browser automation
 playwright>=1.45,<2
 
-# Data validation and configuration
+# Data validation, serialization, and configuration
 pydantic>=2.7,<3
+jsonschema>=4.22,<5
+orjson>=3.10,<4
 PyYAML>=6,<7
 python-dotenv>=1,<2
 
-# Code generation and analysis
+# Auth and cryptographic inspection
+PyJWT>=2.8,<3
+cryptography>=42,<45
+
+# Code generation, formatting, and static analysis
 Jinja2>=3.1,<4
 astroid>=3,<4
 packaging>=24,<27
+ruff>=0.6,<1
+bandit>=1.7,<2
 
 # Async and utility support
 tenacity>=8.2,<10
