@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-ORION - REPLAYER.PY (OFFENSIVE REPLAY & EXPLOITATION ENGINE v1.0)
+ORION - REPLAYER.PY (REPLAY & VERIFICATION ENGINE v5.1)
 Module: REPLAYER
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 from datetime import datetime, timezone
 import hashlib
 import inspect
@@ -31,7 +32,7 @@ except ImportError:
         return None
 
 MODULE = "REPLAYER"
-VERSION = "5.0"
+VERSION = "5.1"
 
 SENSITIVE_HEADERS = {
     "authorization",
@@ -66,7 +67,6 @@ def _run_coro(coro: Any) -> Any:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
-    import concurrent.futures
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
@@ -90,6 +90,49 @@ def _replay_dir() -> Path:
     return path
 
 
+def _build_transport(
+    base_url: str,
+    verify_ssl: bool,
+    timeout: float,
+    concurrency: int,
+    max_response_bytes: int,
+) -> Any:
+    """Instantiates SecureTransport while adapting to signature differences."""
+    if SecureTransport is None:
+        raise RuntimeError("SecureTransport module is required for replay execution.")
+
+    sig = inspect.signature(SecureTransport.__init__)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+    candidates: dict[str, Any] = {
+        "verify_ssl": verify_ssl,
+        "verify": verify_ssl,
+        "timeout": timeout,
+        "max_concurrency": concurrency,
+        "concurrency": concurrency,
+        "max_response_bytes": max_response_bytes,
+    }
+
+    kwargs: dict[str, Any] = {}
+    for key, val in candidates.items():
+        if key in params or accepts_kwargs:
+            if key == "verify" and "verify_ssl" in params:
+                continue
+            if key == "concurrency" and "max_concurrency" in params:
+                continue
+            kwargs[key] = val
+
+    try:
+        return SecureTransport(base_url, **kwargs)
+    except TypeError:
+        fallback_kwargs = {"verify": verify_ssl, "timeout": timeout}
+        filtered = {k: v for k, v in fallback_kwargs.items() if k in params or accepts_kwargs}
+        return SecureTransport(base_url, **filtered)
+
+
 class ReplayError(Exception):
     pass
 
@@ -97,12 +140,21 @@ class ReplayError(Exception):
 class RequestSanitizer:
     @staticmethod
     def sanitize_headers(headers: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in (headers or {}).items()}
+        sanitized: dict[str, Any] = {}
+        for k, v in (headers or {}).items():
+            if str(k).lower() in SENSITIVE_HEADERS:
+                sanitized[k] = "[REDACTED]"
+            else:
+                sanitized[k] = v
+        return sanitized
 
     @staticmethod
     def sanitize_json(data: Any) -> Any:
         if isinstance(data, dict):
-            return {k: RequestSanitizer.sanitize_json(v) for k, v in data.items()}
+            return {
+                k: ("[REDACTED]" if str(k).lower() in SENSITIVE_FIELDS else RequestSanitizer.sanitize_json(v))
+                for k, v in data.items()
+            }
         if isinstance(data, list):
             return [RequestSanitizer.sanitize_json(item) for item in data]
         return data
@@ -168,10 +220,10 @@ class HTTPReplayEngine:
         self.base_url = base_url.rstrip("/")
         self.origin = self._origin(base_url)
         self.concurrency = max(1, min(int(concurrency), 30))
-        self.timeout = timeout
-        self.verify_ssl = verify_ssl
-        self.max_response_bytes = max_response_bytes
-        self.shared_context = shared_context or {}
+        self.timeout = float(timeout)
+        self.verify_ssl = bool(verify_ssl)
+        self.max_response_bytes = int(max_response_bytes)
+        self.shared_context = shared_context if isinstance(shared_context, dict) else {}
 
         self.results: list[dict[str, Any]] = []
         self.findings: list[dict[str, Any]] = []
@@ -222,11 +274,12 @@ class HTTPReplayEngine:
     def _inject_live_credentials(self, headers: dict[str, Any]) -> dict[str, Any]:
         updated_headers = dict(headers)
         active_headers = self.shared_context.get("active_headers") or {}
-        for key, value in active_headers.items():
-            updated_headers[key] = value
+        if isinstance(active_headers, dict):
+            for key, value in active_headers.items():
+                updated_headers[key] = value
 
         harvested_tokens = self.shared_context.get("harvested_tokens") or []
-        if harvested_tokens and "Authorization" not in updated_headers:
+        if harvested_tokens and not any(k.lower() == "authorization" for k in updated_headers):
             latest_token = str(harvested_tokens[-1])
             if not latest_token.startswith("Bearer "):
                 latest_token = f"Bearer {latest_token}"
@@ -245,39 +298,56 @@ class HTTPReplayEngine:
             started = time.perf_counter()
 
             try:
-                response = await transport.request(
-                    method,
-                    url,
-                    headers=headers,
-                    json=artifact.get("json_body"),
-                    max_response_bytes=self.max_response_bytes,
+                response = await _maybe_await(
+                    transport.request(
+                        method,
+                        url,
+                        headers=headers,
+                        json=artifact.get("json_body"),
+                        max_response_bytes=self.max_response_bytes,
+                    )
                 )
+                if response is None:
+                    raise ReplayError("Transport returned None response.")
+
                 elapsed = time.perf_counter() - started
-                content = response.content if isinstance(response.content, (bytes, bytearray)) else str(response.text).encode("utf-8")
+                raw_content = getattr(response, "content", None)
+                if isinstance(raw_content, (bytes, bytearray)):
+                    content = bytes(raw_content)[: self.max_response_bytes]
+                else:
+                    text_val = getattr(response, "text", "")
+                    content = str(text_val).encode("utf-8")[: self.max_response_bytes]
+
+                status_code = getattr(response, "status_code", 0)
+                response_text = getattr(response, "text", content.decode("utf-8", errors="replace"))
 
                 return {
                     "record_id": artifact.get("record_id"),
                     "method": method,
                     "url": url,
-                    "status": response.status_code,
+                    "status": status_code,
                     "expected_status": artifact.get("expected_status"),
                     "elapsed_ms": round(elapsed * 1000, 3),
-                    "fingerprint": self.fingerprint(bytes(content)),
+                    "fingerprint": self.fingerprint(content),
                     "json_schema": self.extract_json_schema(content),
                     "body_size": len(content),
                     "truncated": len(content) >= self.max_response_bytes,
-                    "response_snippet": str(response.text)[:1000],
+                    "response_snippet": str(response_text)[:1000],
                     "error": None,
                 }
             except Exception as exc:
                 return {
                     "record_id": artifact.get("record_id"),
+                    "method": method,
                     "url": url,
                     "error": type(exc).__name__,
                     "details": str(exc),
                 }
 
     async def compare(self, result: dict[str, Any]) -> None:
+        if result.get("error"):
+            return
+
         expected = result.get("expected_status")
         actual = result.get("status")
 
@@ -328,16 +398,16 @@ class HTTPReplayEngine:
     async def replay(self, artifacts: list[dict[str, Any]]) -> dict[str, Any]:
         if not artifacts:
             raise ReplayError("No replay artifacts supplied.")
-        if SecureTransport is None:
-            raise RuntimeError("SecureTransport module is required for zero-simulation red team execution.")
 
-        async with SecureTransport(
-            self.base_url,
+        transport = _build_transport(
+            base_url=self.base_url,
             verify_ssl=self.verify_ssl,
             timeout=self.timeout,
-            max_concurrency=self.concurrency,
+            concurrency=self.concurrency,
             max_response_bytes=self.max_response_bytes,
-        ) as transport:
+        )
+
+        async with transport:
             tasks = [
                 self.replay_one(transport, artifact, index)
                 for index, artifact in enumerate(artifacts)
@@ -385,6 +455,9 @@ async def run_replay_audit(
     target_url: str,
     artifact_paths: list[str],
     concurrency: int = 5,
+    verify_ssl: bool = False,
+    timeout: float = 15.0,
+    max_response_bytes: int = 1024000,
     shared_context: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -393,6 +466,9 @@ async def run_replay_audit(
     engine = HTTPReplayEngine(
         base_url=target_url,
         concurrency=concurrency,
+        timeout=timeout,
+        verify_ssl=verify_ssl,
+        max_response_bytes=max_response_bytes,
         shared_context=shared_context,
     )
     return await engine.replay(artifacts)
@@ -413,6 +489,9 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
     raw_artifacts = payload.get("artifacts") or shared_context.get("replay_artifacts") or []
     artifact_paths = payload.get("artifact_paths") or []
     concurrency = int(payload.get("concurrency") or 5)
+    verify_ssl = bool(payload.get("verify_ssl", False))
+    timeout = float(payload.get("timeout") or 15.0)
+    max_response_bytes = int(payload.get("max_response_bytes") or 1024000)
 
     try:
         recorder = RequestRecorder()
@@ -437,6 +516,9 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
         engine = HTTPReplayEngine(
             base_url=target,
             concurrency=concurrency,
+            timeout=timeout,
+            verify_ssl=verify_ssl,
+            max_response_bytes=max_response_bytes,
             shared_context=shared_context,
         )
         report = _run_coro(engine.replay(loaded))
