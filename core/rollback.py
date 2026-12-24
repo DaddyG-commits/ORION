@@ -21,10 +21,21 @@ class RollbackManager:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
 
     def _atomic_restore(self, backup: Path, target: Path) -> None:
+        resolved_backup = backup.resolve()
+        if resolved_backup.parent != self.backup_dir or not resolved_backup.is_file():
+            raise ValueError("Backup file is outside the module backup directory.")
+
         temp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         temporary = self.modules_dir / temp_name
         try:
-            shutil.copy2(backup, temporary)
+            with resolved_backup.open("rb") as src, temporary.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+                dst.flush()
+                os.fsync(dst.fileno())
+            try:
+                shutil.copymode(resolved_backup, temporary)
+            except OSError:
+                pass
             temporary.replace(target)
         finally:
             if temporary.exists():
