@@ -101,8 +101,8 @@ def show_header(engine: OrionEngine) -> None:
     active_target = _active_target(engine)
     console.print(
         Panel(
-            "[bold green]ORION[/bold green] • adaptive local AI engineering \n"
-            f"Developer: [cyan]{escape('DaddyG')}[/cyan] | "
+            "[bold green]ORION[/bold green] • adaptive local AI attack framework \n"
+            f"Developer: [cyan]{escape('REDTEAM')}[/cyan] | "
             f"Model: [cyan]{escape(str(engine.ai.model))}[/cyan] | "
             f"Target: [yellow]{escape(active_target)}[/yellow]",
             border_style="cyan",
