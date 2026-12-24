@@ -11,6 +11,16 @@ _NON_RETRYABLE_MARKERS = (
     "scope denied",
     "unauthorized",
 )
+_FENCE_RE = re.compile(r"^```(?:python)?\s*\n|\n```\s*$", re.IGNORECASE)
+
+
+def _strip_fences(source: str) -> str:
+    cleaned = source.strip()
+    if cleaned.startswith("```"):
+        cleaned = _FENCE_RE.sub("", cleaned)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+    return cleaned.strip()
 
 
 def _build_digest(
@@ -65,6 +75,7 @@ def run_reactive_probe_with_repair(
     max_repairs: int = 1,
 ) -> dict[str, Any]:
     """Generates, AST-validates, executes, and repairs once if needed a custom probe."""
+    repairs_budget = max(0, int(max_repairs))
     root_path = Path(engine.root)
     checks_dir = root_path / "reports" / "custom_checks"
     checks_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +89,7 @@ def run_reactive_probe_with_repair(
     error_feedback = ""
     attempts_used = 0
 
-    for attempt in range(max_repairs + 1):
+    for attempt in range(repairs_budget + 1):
         attempts_used = attempt + 1
         prompt = (
             f"Target: {target_url}\n"
@@ -94,13 +105,17 @@ def run_reactive_probe_with_repair(
             prompt += f"\nPrevious attempt failed with:\n{error_feedback}\nFix the bug."
 
         try:
-            code = engine.ai.generate_code(
+            raw_code = engine.ai.generate_code(
                 task=prompt,
                 language="python",
                 component_name=script_path.stem,
             )
-            if not isinstance(code, str) or not code.strip():
+            if not isinstance(raw_code, str) or not raw_code.strip():
                 raise RuntimeError("Generated probe source is empty.")
+
+            code = _strip_fences(raw_code)
+            if not code:
+                raise RuntimeError("Generated probe source is empty after fence cleanup.")
 
             tree = ast.parse(code)
             has_run = any(
