@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ORION - LIVE LOGIN VERIFIER v1.0
+ORION - LIVE LOGIN VERIFIER v4.1
 Module: LIVE_LOGIN_VERIFIER
 """
 
@@ -39,7 +39,7 @@ except ImportError:
 
 
 MODULE = "LIVE_LOGIN_VERIFIER"
-VERSION = "4.0"
+VERSION = "4.1"
 
 TIMEOUT = 15
 MAX_RESPONSE_SIZE = 1_024_000
@@ -164,6 +164,7 @@ class LiveLoginVerifier:
         self.findings: list[dict[str, Any]] = []
         self.evidence: list[dict[str, Any]] = []
         self.transport: Any = None
+        self._seen_findings: set[tuple[str, str]] = set()
 
         self.initial_session_fingerprints: set[tuple[str, str]] = set()
         self.authenticated_session_fingerprints: set[tuple[str, str]] = set()
@@ -210,6 +211,11 @@ class LiveLoginVerifier:
         detail: str,
         confidence: str = "HIGH",
     ) -> None:
+        dedup_key = (severity, title)
+        if dedup_key in self._seen_findings:
+            return
+        self._seen_findings.add(dedup_key)
+
         finding = {
             "module": MODULE,
             "severity": severity,
@@ -231,30 +237,35 @@ class LiveLoginVerifier:
             "timestamp": timestamp(),
         })
 
-    def _session_fingerprints(self) -> set[tuple[str, str]]:
+    def _session_fingerprints(self, response: Any = None) -> set[tuple[str, str]]:
         result: set[tuple[str, str]] = set()
-        if not self.transport or not hasattr(self.transport, "client"):
-            return result
-        for cookie in getattr(getattr(self.transport.client, "cookies", None), "jar", []):
-            name = str(getattr(cookie, "name", "")).lower()
+        cookies_map: dict[str, Any] = {}
+        resp_cookies = getattr(response, "cookies", None)
+        if isinstance(resp_cookies, dict):
+            cookies_map.update(resp_cookies)
+        client = getattr(self.transport, "_sync_client", None) or getattr(self.transport, "client", None)
+        jar = getattr(getattr(client, "cookies", None), "jar", None)
+        if jar is not None:
+            for cookie in list(jar):
+                cookies_map[str(getattr(cookie, "name", ""))] = str(getattr(cookie, "value", ""))
+
+        for name_raw, val_raw in cookies_map.items():
+            name = str(name_raw or "").lower()
             if any(marker in name for marker in SESSION_MARKERS):
-                result.add((name, fingerprint(str(getattr(cookie, "value", "")))))
+                result.add((name, fingerprint(str(val_raw or ""))))
         return result
 
     async def _cookie_security(self, response: Any) -> None:
         headers = getattr(response, "headers", None)
-        if headers is None:
+        if not isinstance(headers, dict):
             return
-        if hasattr(headers, "get_list"):
-            set_cookie_headers = headers.get_list("set-cookie")
-        else:
-            raw = headers.get("set-cookie", "")
-            set_cookie_headers = [raw] if raw else []
+        raw_cookie = headers.get("set-cookie", "")
+        set_cookie_headers = [raw_cookie] if raw_cookie else []
 
-        for raw_cookie in set_cookie_headers:
-            if not raw_cookie:
+        for raw_cookie_item in set_cookie_headers:
+            if not raw_cookie_item:
                 continue
-            parts = [part.strip() for part in str(raw_cookie).split(";")]
+            parts = [part.strip() for part in str(raw_cookie_item).split(";")]
             if not parts:
                 continue
 
@@ -341,14 +352,16 @@ class LiveLoginVerifier:
         return None, None
 
     async def _identity_request(self) -> tuple[Any, Any]:
-        response = await self.transport.get(
+        response = await self.transport.request_async(
+            "GET",
             self.identity_path,
             headers={"Accept": "application/json"},
         )
         self.request_count += 1
 
+        raw_text = str(getattr(response, "text", "") or "")
         try:
-            body = response.json()
+            body = json.loads(raw_text) if raw_text.strip() else None
         except Exception:
             body = None
 
@@ -458,8 +471,9 @@ class LiveLoginVerifier:
         await self._cookie_security(response)
 
         resp_headers = getattr(response, "headers", None)
-        is_redirect = bool(getattr(response, "is_redirect", False))
-        if is_redirect and resp_headers is not None:
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        is_redirect = status_code in (301, 302, 303, 307, 308)
+        if is_redirect and isinstance(resp_headers, dict):
             location = resp_headers.get("location", "")
             if location:
                 redirect_url = urljoin(str(getattr(response, "url", self.target_url)), location)
@@ -471,7 +485,7 @@ class LiveLoginVerifier:
                     )
                     return False
 
-        self.authenticated_session_fingerprints = self._session_fingerprints()
+        self.authenticated_session_fingerprints = self._session_fingerprints(response)
         rotated = bool(self.authenticated_session_fingerprints - self.initial_session_fingerprints)
 
         if self.initial_session_fingerprints and not rotated:
@@ -489,13 +503,13 @@ class LiveLoginVerifier:
 
         self._save_evidence(
             "login_submission",
-            getattr(response, "status_code", None),
+            status_code,
             {
                 "redirect_status": is_redirect,
-                "redirect_present": bool(resp_headers.get("location")) if resp_headers is not None else False,
+                "redirect_present": bool(resp_headers.get("location")) if isinstance(resp_headers, dict) else False,
                 "session_rotation_observed": rotated,
                 "csrf_field_discovered": bool(csrf_name),
-                "response_snippet": str(getattr(response, "text", "") or "")[:300],
+                "response_hash": fingerprint(str(getattr(response, "text", "") or "")),
             },
         )
 
@@ -520,11 +534,11 @@ class LiveLoginVerifier:
                     "The identity endpoint confirmed active authenticated status.",
                     "HIGH",
                 )
-                cookies_obj = getattr(getattr(self.transport, "client", None), "cookies", None)
-                if cookies_obj is not None and hasattr(cookies_obj, "items"):
-                    for cookie_name, cookie_val in cookies_obj.items():
+                resp_cookies = getattr(identity_response, "cookies", None)
+                if isinstance(resp_cookies, dict):
+                    for cookie_name in resp_cookies:
                         if any(marker in str(cookie_name).lower() for marker in SESSION_MARKERS):
-                            self.shared_context.setdefault("harvested_tokens", []).append(cookie_val)
+                            self.shared_context.setdefault("session_cookie_names", []).append(str(cookie_name))
             else:
                 await self._record(
                     "MEDIUM",
@@ -614,6 +628,7 @@ class LiveLoginVerifier:
                 "logout_invalidation_verified": self.logout_verified,
                 "requests_made": self.request_count,
             },
+            "findings_count": len(self.findings),
             "findings": self.findings,
             "evidence": self.evidence,
             "credential_handling": {
