@@ -7,10 +7,19 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import hashlib
 import time
 from typing import Any
 
 import httpx
+
+_STACK_TRACE_MARKERS = (
+    "fatal error:",
+    "uncaught runtimeexception",
+    "stack trace:",
+    "illuminate\\support\\facades",
+    "traceback (most recent call last)",
+)
 
 
 def _normalize_headers(raw_headers: dict[str, str] | None) -> dict[str, str]:
@@ -47,6 +56,11 @@ def _serialize_cookie_jar(cookies: httpx.Cookies | dict[str, str] | None) -> dic
     return merged
 
 
+def _detect_error_markers(text: str) -> list[str]:
+    lower = (text or "").lower()
+    return [marker for marker in _STACK_TRACE_MARKERS if marker in lower]
+
+
 @dataclass
 class TransportResponse:
     status_code: int
@@ -57,6 +71,8 @@ class TransportResponse:
     cookies: dict[str, str] = field(default_factory=dict)
     elapsed_ms: float = 0.0
     error: str | None = None
+    body_hash: str = ""
+    body_bytes: int = 0
 
     def getheaders(self) -> list[tuple[str, str]]:
         """Compatibility shim for urllib-style callers expecting `.getheaders()`."""
@@ -80,6 +96,7 @@ class SecureTransport:
         verify_ssl: bool | None = None,
         max_concurrency: int = 10,
         max_response_bytes: int = 1_024_000,
+        max_retries: int = 1,
         headers: dict[str, str] | None = None,
         cookies: dict[str, str] | None = None,
     ) -> None:
@@ -102,6 +119,7 @@ class SecureTransport:
         self.verify_ssl = resolved_verify
         self.max_concurrency = max(1, min(int(max_concurrency), 64))
         self.max_response_bytes = max(1024, int(max_response_bytes))
+        self.max_retries = max(0, min(int(max_retries), 3))
 
         self.default_headers: dict[str, str] = {
             "User-Agent": (
@@ -164,9 +182,11 @@ class SecureTransport:
         header_map = _normalize_headers({str(k): str(v) for k, v in resp.headers.items()})
 
         raw_bytes = bytes(resp.content or b"")
-        if len(raw_bytes) > max_bytes:
+        total_bytes = len(raw_bytes)
+        if total_bytes > max_bytes:
             raw_bytes = raw_bytes[:max_bytes]
         text_body = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
+        body_hash = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
 
         return TransportResponse(
             status_code=int(resp.status_code),
@@ -177,6 +197,8 @@ class SecureTransport:
             cookies=merged_cookies,
             elapsed_ms=round(elapsed_ms, 2),
             error=None,
+            body_hash=body_hash,
+            body_bytes=total_bytes,
         )
 
     @staticmethod
@@ -212,33 +234,41 @@ class SecureTransport:
         json_body, content_body, form_data = self._split_body_args(payload, effective_json, data)
         started = time.monotonic()
 
-        try:
-            client = self._get_sync_client()
-            resp = client.request(
-                (method or "GET").upper(),
-                url,
-                headers=req_headers or None,
-                cookies=cookies or None,
-                json=json_body,
-                content=content_body,
-                data=form_data,
-            )
-            jar_map = _serialize_cookie_jar(client.cookies)
-            self.last_error = None
-            return self._wrap_response(resp, jar_map, (time.monotonic() - started) * 1000.0, limit)
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            self.last_error = err
-            return TransportResponse(
-                status_code=0,
-                headers={},
-                text="",
-                content=b"",
-                url=url,
-                cookies={},
-                elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error=err,
-            )
+        last_err = ""
+        for attempt in range(self.max_retries + 1):
+            try:
+                client = self._get_sync_client()
+                resp = client.request(
+                    (method or "GET").upper(),
+                    url,
+                    headers=req_headers or None,
+                    cookies=cookies or None,
+                    json=json_body,
+                    content=content_body,
+                    data=form_data,
+                )
+                jar_map = _serialize_cookie_jar(client.cookies)
+                self.last_error = None
+                return self._wrap_response(resp, jar_map, (time.monotonic() - started) * 1000.0, limit)
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                if attempt < self.max_retries:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+
+        self.last_error = last_err
+        return TransportResponse(
+            status_code=0,
+            headers={},
+            text="",
+            content=b"",
+            url=url,
+            cookies={},
+            elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
+            error=last_err,
+            body_hash="",
+            body_bytes=0,
+        )
 
     def request(
         self,
@@ -283,11 +313,23 @@ class SecureTransport:
         json_body, content_body, form_data = self._split_body_args(payload, effective_json, data)
         started = time.monotonic()
 
-        try:
-            client = self._get_async_client()
-            sem = self._async_semaphore
-            if sem is not None:
-                async with sem:
+        last_err = ""
+        for attempt in range(self.max_retries + 1):
+            try:
+                client = self._get_async_client()
+                sem = self._async_semaphore
+                if sem is not None:
+                    async with sem:
+                        resp = await client.request(
+                            (method or "GET").upper(),
+                            url,
+                            headers=req_headers or None,
+                            cookies=cookies or None,
+                            json=json_body,
+                            content=content_body,
+                            data=form_data,
+                        )
+                else:
                     resp = await client.request(
                         (method or "GET").upper(),
                         url,
@@ -297,32 +339,28 @@ class SecureTransport:
                         content=content_body,
                         data=form_data,
                     )
-            else:
-                resp = await client.request(
-                    (method or "GET").upper(),
-                    url,
-                    headers=req_headers or None,
-                    cookies=cookies or None,
-                    json=json_body,
-                    content=content_body,
-                    data=form_data,
-                )
-            jar_map = _serialize_cookie_jar(client.cookies)
-            self.last_error = None
-            return self._wrap_response(resp, jar_map, (time.monotonic() - started) * 1000.0, limit)
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            self.last_error = err
-            return TransportResponse(
-                status_code=0,
-                headers={},
-                text="",
-                content=b"",
-                url=url,
-                cookies={},
-                elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error=err,
-            )
+                jar_map = _serialize_cookie_jar(client.cookies)
+                self.last_error = None
+                return self._wrap_response(resp, jar_map, (time.monotonic() - started) * 1000.0, limit)
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+                    continue
+
+        self.last_error = last_err
+        return TransportResponse(
+            status_code=0,
+            headers={},
+            text="",
+            content=b"",
+            url=url,
+            cookies={},
+            elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
+            error=last_err,
+            body_hash="",
+            body_bytes=0,
+        )
 
     async def get(
         self,
@@ -419,6 +457,7 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
             json_data=effective_json,
             data=payload.get("data"),
         )
+        markers = _detect_error_markers(resp.text)
         result: dict[str, Any] = {
             "status": "error" if resp.error else "completed",
             "module": "transport",
@@ -427,9 +466,14 @@ def run(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
             "http_status": resp.status_code,
             "url": resp.url,
             "elapsed_ms": resp.elapsed_ms,
+            "body_bytes": resp.body_bytes,
+            "body_hash": resp.body_hash,
             "cookies": resp.cookies,
             "body_sample": resp.text[:500],
         }
+        if markers:
+            result["error_leak_detected"] = True
+            result["error_markers"] = markers
         if resp.error:
             result["error"] = resp.error
         return result
