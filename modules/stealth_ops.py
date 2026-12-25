@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-STEALTH_OPS.PY v1.0 — Transport Pacing & Security Control Assessment Module
+STEALTH_OPS.PY v1.1 — Transport Pacing & Security Control Assessment Module
 """
 import asyncio
+import concurrent.futures
 import hashlib
 import inspect
 import sys
@@ -26,7 +27,7 @@ except ImportError:
 class _FallbackSecureTransport:
     """Lightweight HTTP transport fallback when modules.transport is not present."""
 
-    def __init__(self, base_url: str, timeout: float = 10.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 10.0, **_: Any) -> None:
         self.base_url = base_url.rstrip("/")
         self._client = httpx.Client(
             verify=False,
@@ -97,17 +98,35 @@ def broadcast_tg_alert_sync(loot_type, details):
             pass
 
 
+def _build_transport(target_url: str, proxy_url: str | None = None, timeout: float = 12.0):
+    params = inspect.signature(SecureTransport.__init__).parameters
+    kwargs: dict[str, Any] = {}
+    if "proxy_url" in params and proxy_url:
+        kwargs["proxy_url"] = proxy_url
+    if "timeout" in params:
+        kwargs["timeout"] = timeout
+    if "verify_ssl" in params:
+        kwargs["verify_ssl"] = False
+    return SecureTransport(target_url, **kwargs)
+
+
 class StealthOperationsEngine:
     """Executes paced transport requests and summarizes edge/HTTP control indicators."""
 
-    def __init__(self, target_url, proxy_url=None):
+    def __init__(self, target_url, proxy_url=None, timeout: float = 12.0):
         self.target_url = target_url
         self.proxy_url = proxy_url
-        self.transport = SecureTransport(target_url)
-        self.results = []
+        self.transport = _build_transport(target_url, proxy_url=proxy_url, timeout=timeout)
+        self.results: list[dict[str, Any]] = []
+        self._baseline_hash: str | None = None
+        self._baseline_bytes: int | None = None
 
     async def close(self):
-        close_fn = getattr(self.transport, "close", None) or getattr(self.transport, "aclose", None)
+        close_fn = (
+            getattr(self.transport, "close", None)
+            or getattr(self.transport, "close_sync", None)
+            or getattr(self.transport, "aclose", None)
+        )
         if callable(close_fn):
             try:
                 res = close_fn()
@@ -117,21 +136,21 @@ class StealthOperationsEngine:
                 pass
 
     def _execute_probe_sync(self, path, payload=None, method="GET"):
+        clean_path = str(path or "/")
+        if not clean_path.startswith("/"):
+            clean_path = "/" + clean_path
+
+        started = time.monotonic()
         try:
-            clean_path = str(path or "/")
-            if not clean_path.startswith("/"):
-                clean_path = "/" + clean_path
-
             apply_behavioral_jitter()
-
-            started = time.monotonic()
             status, headers, body = self.transport.request(method, clean_path, payload=payload)
             elapsed = round(time.monotonic() - started, 3)
 
             terminal(f"{COLORS['CYAN']}[+] Probe [{method}] {clean_path} -> HTTP {status} ({elapsed}s){COLORS['RESET']}")
 
             body_str = body if isinstance(body, str) else str(body or "")
-            loot_hash = hashlib.sha256(body_str.encode("utf-8", errors="ignore")).hexdigest()
+            loot_hash = hashlib.sha256(body_str.encode("utf-8", errors="ignore")).hexdigest() if body_str else ""
+            err_val = None if int(status or 0) > 0 else (getattr(self.transport, "last_error", None) or "Transport returned status 0")
 
             return {
                 "path": clean_path,
@@ -141,14 +160,15 @@ class StealthOperationsEngine:
                 "headers": dict(headers) if isinstance(headers, dict) else {},
                 "integrity_hash": loot_hash,
                 "body_sample": body_str[:2048],
-                "error": None,
+                "error": err_val,
             }
         except Exception as exc:
+            elapsed = round(time.monotonic() - started, 3)
             return {
-                "path": str(path or "/"),
+                "path": clean_path,
                 "status": 0,
                 "bytes": 0,
-                "elapsed": 0.0,
+                "elapsed": elapsed,
                 "headers": {},
                 "integrity_hash": "",
                 "body_sample": "",
@@ -169,17 +189,37 @@ class StealthOperationsEngine:
         result = await asyncio.to_thread(self._execute_probe_sync, path)
         self.results.append(result)
 
-        if result.get("error") or result.get("status", 0) == 0:
+        status = int(result.get("status") or 0)
+        loot_hash = str(result.get("integrity_hash") or "")
+        body_bytes = int(result.get("bytes") or 0)
+
+        if result.get("error") or status == 0:
             return {
+                "target": self.target_url,
                 "path": result.get("path", path),
                 "status": 0,
-                "error": result.get("error", "Connection error"),
+                "bytes": body_bytes,
+                "elapsed": result.get("elapsed", 0.0),
+                "integrity_hash": "",
+                "same_as_baseline": False,
+                "providers": [],
                 "findings": [],
+                "error": result.get("error", "Connection error"),
             }
+
+        if self._baseline_hash is None and loot_hash:
+            self._baseline_hash = loot_hash
+            self._baseline_bytes = body_bytes
+
+        same_as_baseline = bool(
+            result["path"] != "/"
+            and self._baseline_hash
+            and loot_hash == self._baseline_hash
+        )
 
         headers = result.get("headers", {})
         lower_headers = {str(k).lower(): str(v).lower() for k, v in headers.items()}
-        findings = []
+        findings: list[dict[str, Any]] = []
 
         provider_markers = {
             "cf-ray": "Cloudflare",
@@ -210,7 +250,13 @@ class StealthOperationsEngine:
             })
             terminal(f"{COLORS['YELLOW']}[!] Edge/CDN Header Fingerprint: {', '.join(provider_list)}{COLORS['RESET']}")
 
-        status = result["status"]
+        if same_as_baseline and status == 200:
+            findings.append({
+                "type": "Soft-200 Baseline Duplicate",
+                "status": status,
+                "description": "Response matches root baseline hash; likely SPA fallback or error shell.",
+            })
+
         if status in (401, 403, 406, 429):
             terminal(f"{COLORS['RED']}[!] Access / Rate-Limit Status [{status}] on {result['path']}{COLORS['RESET']}")
             findings.append({
@@ -223,15 +269,15 @@ class StealthOperationsEngine:
             "target": self.target_url,
             "path": result["path"],
             "status": status,
-            "bytes": result.get("bytes", 0),
+            "bytes": body_bytes,
             "elapsed": result.get("elapsed", 0.0),
-            "integrity_hash": result.get("integrity_hash", ""),
+            "integrity_hash": loot_hash,
+            "same_as_baseline": same_as_baseline,
             "providers": sorted(providers),
             "findings": findings,
             "error": None,
         }
 
-        # Only persist/notify when explicitly requested and actionable edge throttling/auth signals appear
         if persist_on_signal and status in (401, 403, 429) and providers:
             broadcast_tg_alert_sync("Edge Control Enforcement Signal", assessment_report)
             stream_proof("EDGE_CONTROL_SIGNAL", result["path"], {}, f"Status: {status} | Edge: {sorted(providers)}", assessment_report)
@@ -248,10 +294,10 @@ class StealthOperationsEngine:
         return assessment_report
 
 
-async def run_stealth_engine(target_host, paths_to_probe=None, persist_on_signal=False):
+async def run_stealth_engine(target_host, paths_to_probe=None, persist_on_signal=False, proxy_url=None):
     terminal(
         f"\n{COLORS['MAGENTA']}"
-        f"[***] ORION TRANSPORT & CONTROL ASSESSMENT (SECURETRANSPORT V1.0) "
+        f"[***] ORION TRANSPORT & CONTROL ASSESSMENT (SECURETRANSPORT V1.1) "
         f"[{target_host}] [***]"
         f"{COLORS['RESET']}"
     )
@@ -270,7 +316,7 @@ async def run_stealth_engine(target_host, paths_to_probe=None, persist_on_signal
         return []
 
     normalized_url = f"{parsed.scheme}://{parsed.netloc}"
-    engine = StealthOperationsEngine(normalized_url)
+    engine = StealthOperationsEngine(normalized_url, proxy_url=proxy_url)
     results = []
 
     try:
@@ -296,8 +342,6 @@ def _run_async_coro(coro):
         loop = None
 
     if loop and loop.is_running():
-        import concurrent.futures
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
     return asyncio.run(coro)
@@ -328,13 +372,22 @@ def run(input_data: dict[str, Any]) -> dict[str, Any]:
         paths = None
 
     persist = bool(payload.get("persist_on_signal", False))
+    proxy_url = payload.get("proxy_url")
     findings = _run_async_coro(
-        run_stealth_engine(target, paths_to_probe=paths, persist_on_signal=persist)
+        run_stealth_engine(target, paths_to_probe=paths, persist_on_signal=persist, proxy_url=proxy_url)
     )
+    unique_hashes = sorted({
+        str(r.get("integrity_hash"))
+        for r in findings
+        if isinstance(r, dict) and r.get("integrity_hash")
+    })
+    errors_count = sum(1 for r in findings if isinstance(r, dict) and (r.get("error") or int(r.get("status") or 0) == 0))
     return {
         "status": "completed",
         "module": "stealth_ops",
         "target": target,
+        "unique_hashes_count": len(unique_hashes),
+        "errors_count": errors_count,
         "results": findings,
     }
 
@@ -349,4 +402,5 @@ async def execute_stealth_operations(target_host, paths_to_probe=None, *args, **
         target_host,
         paths_to_probe=paths_to_probe,
         persist_on_signal=bool(kwargs.get("persist_on_signal", False)),
+        proxy_url=kwargs.get("proxy_url"),
     )
