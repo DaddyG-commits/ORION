@@ -53,6 +53,14 @@ class OrionEngine:
         "live_login_verifier",
     ]
 
+    _STACK_TRACE_MARKERS = (
+        "fatal error:",
+        "uncaught runtimeexception",
+        "stack trace:",
+        "illuminate\\support\\facades",
+        "traceback (most recent call last)",
+    )
+
     def __init__(self, *, auto_register: bool = True, auto_approve: bool = True) -> None:
         self.root = Path(__file__).resolve().parent
 
@@ -423,8 +431,13 @@ class OrionEngine:
             existing_f.extend(findings)
             shared_context["findings"] = existing_f[-50:]
 
-    @staticmethod
-    def _summarize_evidence(payload: Any) -> dict[str, Any]:
+    @classmethod
+    def _has_stack_trace_leak(cls, payload: dict[str, Any]) -> bool:
+        body = str(payload.get("body_sample") or "").lower()
+        return any(marker in body for marker in cls._STACK_TRACE_MARKERS)
+
+    @classmethod
+    def _summarize_evidence(cls, payload: Any) -> dict[str, Any]:
         """Extract compact, concrete facts from module or probe outputs for subsequent steps."""
         if payload is None:
             return {"status": "error", "error": "NoneType", "raw_type": "NoneType"}
@@ -435,6 +448,7 @@ class OrionEngine:
         for key in (
             "status",
             "status_code",
+            "http_status",
             "csrf_token",
             "error",
             "reason",
@@ -446,6 +460,9 @@ class OrionEngine:
         ):
             if payload.get(key) is not None:
                 summary[key] = payload.get(key)
+
+        if cls._has_stack_trace_leak(payload):
+            summary["stack_trace_leak"] = True
 
         sess = payload.get("session")
         if isinstance(sess, dict) and isinstance(sess.get("cookies"), dict):
@@ -460,6 +477,13 @@ class OrionEngine:
 
         rows = payload.get("results")
         if isinstance(rows, list):
+            hashes = {
+                str(r.get("integrity_hash"))
+                for r in rows
+                if isinstance(r, dict) and r.get("integrity_hash")
+            }
+            if len(rows) >= 2 and len(hashes) == 1:
+                summary["uniform_response_hash"] = next(iter(hashes))
             interesting = [
                 {"path": r.get("path"), "status": r.get("status")}
                 for r in rows[:20]
@@ -496,6 +520,16 @@ class OrionEngine:
             "structure (e.g., encrypted iv/value/mac JSON vs. JWT) rather than assuming JWTs or "
             "treating HTTP 200 HTML shells as authenticated access. "
             "Expose `def run(input_data: dict) -> dict:` returning a non-empty JSON-serializable dict."
+        )
+
+    def generate_custom_script(self, *, target: str, instruction: str) -> dict[str, Any]:
+        """Hook called by main.py when an attack prompt explicitly requests custom script generation."""
+        target_url = self._normalize_target_url(target)
+        return self.run_adaptive(
+            task=f"Generate targeted verification script for {target_url}: {instruction}",
+            language="python",
+            input_data={"target": target_url, "instruction": instruction},
+            max_repairs=1,
         )
 
     def _intercept_exec(
@@ -1426,6 +1460,12 @@ class OrionEngine:
                 continue
             if not item.get("approved", True):
                 results[mod_name] = {"status": "skipped", "reason": "not approved"}
+                continue
+            if mod_name in {"telegram_notifier", "loot_logger"}:
+                results[mod_name] = {
+                    "status": "skipped",
+                    "reason": "gated during automated attack_target (no explicit event/loot payload)",
+                }
                 continue
 
             try:
