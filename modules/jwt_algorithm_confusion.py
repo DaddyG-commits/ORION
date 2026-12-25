@@ -29,9 +29,25 @@ except ImportError:
         return None
 
 MODULE_NAME = "jwt_algorithm_confusion"
-VERSION = "1.2"
+VERSION = "1.3"
 
 DEFAULT_ENDPOINTS: list[str] = ["/api/me", "/api/admin", "/api/dashboard"]
+
+ERROR_BODY_MARKERS: tuple[str, ...] = (
+    "fatal error:",
+    "uncaught runtimeexception",
+    "stack trace:",
+    "illuminate\\support\\facades",
+    "traceback (most recent call last)",
+)
+
+SPA_SHELL_MARKERS: tuple[str, ...] = (
+    'id="root"',
+    'id="__next"',
+    'id="__nuxt"',
+    "<!doctype html",
+    "<html",
+)
 
 
 def _run_coro(coro: Any) -> Any:
@@ -71,6 +87,15 @@ def _normalize_public_key_bytes(shared_context: dict[str, Any]) -> bytes | None:
     return None
 
 
+def _is_spa_or_error_body(text: str) -> bool:
+    lower = (text or "").lower()
+    if any(m in lower for m in ERROR_BODY_MARKERS):
+        return True
+    if any(m in lower for m in SPA_SHELL_MARKERS):
+        return True
+    return False
+
+
 class JWTAlgorithmConfusionAuditor:
     def __init__(self, target_url: str, shared_context: dict[str, Any] | None = None) -> None:
         cleaned = (target_url or "").strip()
@@ -82,12 +107,26 @@ class JWTAlgorithmConfusionAuditor:
         self.shared_context = shared_context or {}
         self.findings: list[dict[str, Any]] = []
         self.errors: list[dict[str, Any]] = []
+        self.skipped_endpoints: list[str] = []
 
     async def run_async(self) -> dict[str, Any]:
         public_key_bytes = _normalize_public_key_bytes(self.shared_context)
         verify_tls = bool(self.shared_context.get("verify_tls", True))
         timeout = float(self.shared_context.get("timeout", 8.0))
         endpoints = list(self.shared_context.get("endpoints") or DEFAULT_ENDPOINTS)
+
+        if public_key_bytes is None:
+            return {
+                "status": "skipped",
+                "module": MODULE_NAME,
+                "version": VERSION,
+                "target": self.target_url,
+                "reason": "No RSA/EC public key provided in shared_context; refusing unsigned/placeholder token.",
+                "findings_count": 0,
+                "errors_count": 0,
+                "findings": [],
+                "errors": [],
+            }
 
         claims = self.shared_context.get("claims") or {
             "sub": "audit-probe",
@@ -98,8 +137,15 @@ class JWTAlgorithmConfusionAuditor:
         if isinstance(self.shared_context.get("kid"), str) and self.shared_context["kid"]:
             header["kid"] = self.shared_context["kid"]
 
+        candidate_jwt = sign_hs256_jwt(header, claims, public_key_bytes)
+        consecutive_failures = 0
+
         async with httpx.AsyncClient(verify=verify_tls, timeout=timeout) as client:
             for ep in endpoints:
+                if consecutive_failures >= 3:
+                    self.skipped_endpoints.append(str(ep or ""))
+                    continue
+
                 ep_str = str(ep or "")
                 url = (
                     f"{self.target_url}{ep_str}"
@@ -109,33 +155,19 @@ class JWTAlgorithmConfusionAuditor:
 
                 try:
                     baseline_resp = await client.get(url)
+                    consecutive_failures = 0
                 except Exception as exc:
+                    consecutive_failures += 1
                     self.errors.append({"endpoint": ep_str, "stage": "baseline", "error": str(exc)})
                     continue
-
-                if public_key_bytes is None:
-                    self.findings.append(
-                        {
-                            "title": "JWT Algorithm Confusion Audit Skipped (Missing Public Key)",
-                            "severity": "INFO",
-                            "confidence": "LOW",
-                            "endpoint": ep_str,
-                            "evidence": {
-                                "baseline_status": baseline_resp.status_code,
-                                "reason": "No RSA public key provided in shared_context; refusing unsigned/placeholder token.",
-                            },
-                            "recommendation": "Provide the server's public key in shared_context and enforce algorithm allowlists.",
-                        }
-                    )
-                    continue
-
-                candidate_jwt = sign_hs256_jwt(header, claims, public_key_bytes)
 
                 try:
                     probe_resp = await client.get(
                         url, headers={"Authorization": f"Bearer {candidate_jwt}"}
                     )
+                    consecutive_failures = 0
                 except Exception as exc:
+                    consecutive_failures += 1
                     self.errors.append({"endpoint": ep_str, "stage": "probe", "error": str(exc)})
                     continue
 
@@ -145,8 +177,10 @@ class JWTAlgorithmConfusionAuditor:
                 length_delta = abs(len(probe_resp.text) - len(baseline_resp.text))
                 auth_header_changed = probe_auth != baseline_auth
 
-                if probe_resp.status_code == 200 and (
-                    baseline_resp.status_code in (401, 403) or status_changed or auth_header_changed
+                if (
+                    probe_resp.status_code == 200
+                    and not _is_spa_or_error_body(probe_resp.text)
+                    and (baseline_resp.status_code in (401, 403) or status_changed or auth_header_changed)
                 ):
                     confidence = (
                         "HIGH"
@@ -188,11 +222,15 @@ class JWTAlgorithmConfusionAuditor:
                         )
                     )
 
+        status_val = "partial" if (self.errors or self.skipped_endpoints) else "completed"
         return {
-            "status": "completed",
+            "status": status_val,
             "module": MODULE_NAME,
             "version": VERSION,
             "target": self.target_url,
+            "skipped_endpoints": self.skipped_endpoints,
+            "findings_count": len(self.findings),
+            "errors_count": len(self.errors),
             "findings": self.findings,
             "errors": self.errors,
         }
