@@ -31,6 +31,10 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\^\[\[[0-9;?]*[a-zA-Z~]
 _HOST_RE = re.compile(
     r"^(?:https?://)?(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|localhost))(?::\d+)?(?:/.*)?$"
 )
+_URL_OR_HOST_TOKEN_RE = re.compile(
+    r"(?:https?://[^\s<>\"']+|(?<![A-Za-z0-9.-])(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?::\d+)?(?:/[^\s<>\"']*)?)",
+    re.IGNORECASE,
+)
 
 
 def _clean_terminal_input(raw: str) -> str:
@@ -39,13 +43,36 @@ def _clean_terminal_input(raw: str) -> str:
 
 
 def _is_valid_target(target: str) -> bool:
-    t = (target or "").strip()
+    t = (target or "").strip().strip(".,;:!?()[]{}'\"")
     if not t or "<" in t or ">" in t or any(ch.isspace() for ch in t):
         return False
     if not _HOST_RE.match(t):
         return False
     parsed = urlparse(t if "://" in t else f"https://{t}")
     return bool(parsed.hostname)
+
+
+def _parse_attack_command(remainder: str) -> tuple[str | None, str]:
+    """Extract a target host/URL and any trailing instruction from an attack prompt."""
+    text = (remainder or "").strip()
+    if not text:
+        return None, ""
+
+    tokens = text.split()
+    first = tokens[0].strip(".,;:!?()[]{}'\"")
+    if _is_valid_target(first):
+        tail = " ".join(tokens[1:]).strip()
+        return first, tail
+
+    for match in _URL_OR_HOST_TOKEN_RE.finditer(text):
+        candidate = match.group(0).strip(".,;:!?()[]{}'\"")
+        if _is_valid_target(candidate):
+            before = text[: match.start()].strip()
+            after = text[match.end() :].strip()
+            tail = " ".join(part for part in (before, after) if part).strip()
+            return candidate, tail
+
+    return None, text
 
 
 def _status_style(status: str | None) -> str:
@@ -142,7 +169,7 @@ def show_help() -> None:
     table.add_row("memory", "Show stored targets, strikes, feedback, and loot artifacts")
     table.add_row("modules", "List registered components")
     table.add_row("scan", "Discover local Python modules")
-    table.add_row("attack <target>", "Execute all available modules/ against a given target")
+    table.add_row("attack <target> [instruction]", "Execute modules against a target (with optional directive)")
     table.add_row("sync", "Auto-register and approve modules in modules/")
     table.add_row("rollback <component>", "Roll back an integrated component")
     table.add_row("status", "Display system status")
@@ -219,7 +246,7 @@ def _execute_campaign_workflow(
 
 
 def _run_auto_target_pipeline(
-    engine: OrionEngine, task: str, targets: list[str]
+    engine: OrionEngine, task: str, targets: list[str], instruction: str = ""
 ) -> None:
     """Advance from target capture -> Phase 1 planning -> Phase 2 execution."""
     active = _active_target(engine)
@@ -233,6 +260,25 @@ def _run_auto_target_pipeline(
             border_style="cyan",
         )
     )
+
+    if instruction and "script" in instruction.lower():
+        script_hook = getattr(engine, "generate_custom_script", None)
+        if callable(script_hook):
+            script_res = script_hook(target=active, instruction=instruction)
+            console.print(
+                Panel(
+                    json.dumps(script_res, indent=2, ensure_ascii=False, default=str)
+                    if isinstance(script_res, dict)
+                    else str(script_res),
+                    title=f"Custom Script Hook • Target: {escape(active)}",
+                    border_style="magenta",
+                )
+            )
+        else:
+            console.print(
+                "[yellow]Note: Custom script generation hook is not implemented on OrionEngine; "
+                "proceeding with registered campaign workflow.[/yellow]"
+            )
 
     _show_target_bar(engine, "Phase 2/2: Continuous Execution")
     campaign_res = _execute_campaign_workflow(engine, task, targets)
@@ -309,22 +355,23 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "attack":
-        if len(parts) < 2 or not _is_valid_target(parts[1]):
-            console.print("[yellow]Usage: attack <domain_or_url> (e.g. attack example.com)[/yellow]")
+        remainder = clean_cmd[len(parts[0]) :].strip()
+        target, instruction = _parse_attack_command(remainder)
+        if not target:
+            console.print("[yellow]Usage: attack <domain_or_url> [instruction] (e.g. attack example.com)[/yellow]")
             return True
 
-        target = parts[1].strip()
         if hasattr(engine, "_sync_ai_target"):
             engine._sync_ai_target(target, priority=True)
         elif hasattr(engine.ai, "remember_target"):
             engine.ai.remember_target(target, priority=True)
 
-        task = f"attack {target}"
-        _run_auto_target_pipeline(engine, task, [target])
+        task = f"attack {target} {instruction}".strip()
+        _run_auto_target_pipeline(engine, task, [target], instruction=instruction)
         return True
 
     if action == "campaign":
-        task = clean_cmd[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]) :].strip()
         if not task:
             console.print("[yellow]Usage: campaign <task>[/yellow]")
             return True
@@ -446,7 +493,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "plan":
-        task = clean_cmd[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]) :].strip()
 
         if not task:
             console.print("[yellow]Usage: plan <task>[/yellow]")
@@ -592,7 +639,7 @@ def handle(engine: OrionEngine, command: str) -> bool:
         return True
 
     if action == "ask":
-        task = clean_cmd[len(parts[0]):].strip()
+        task = clean_cmd[len(parts[0]) :].strip()
         if not task:
             console.print("[yellow]Usage: ask <task>[/yellow]")
             return True
