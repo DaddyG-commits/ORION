@@ -114,7 +114,7 @@ ORION_MODULE_CATALOG: dict[str, dict[str, str]] = {
 
 
 # ==============================================================================
-# LOGGING (single, idempotent, shared by all classes)
+# LOGGING
 # ==============================================================================
 
 class RedTeamLogger:
@@ -141,11 +141,11 @@ logger = RedTeamLogger().logger
 
 
 # ==============================================================================
-# CONFIG (env-driven, single source of truth)
+# CONFIG — no target here, ever
 # ==============================================================================
 
 class OrionConfig:
-    """Runtime configuration. All values overridable via ORION_* env vars."""
+    """Runtime config. All ORION_* env-driven. Target is NOT stored here."""
 
     def __init__(self) -> None:
         # --- Ollama / LLM ---------------------------------------------------
@@ -169,7 +169,7 @@ class OrionConfig:
         self.code_max_tokens: int = int(os.getenv("ORION_CODE_MAX_TOKENS", "3072"))
 
         # --- Campaign --------------------------------------------------------
-        self.max_attempts_per_target: int = int(os.getenv("ORION_MAX_ATTEMPTS", "10"))
+        self.max_attempts_per_target: int = int(os.getenv("ORION_MAX_ATTEMPTS", "12"))
         self.max_step_retries: int = int(os.getenv("ORION_MAX_STEP_RETRIES", "3"))
         self.max_campaign_steps: int = int(os.getenv("ORION_MAX_CAMPAIGN_STEPS", "48"))
         self.ensure_all_modules: bool = os.getenv("ORION_ENSURE_ALL_19_MODULES", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -206,7 +206,14 @@ class OrionConfig:
 
         # --- Misc ------------------------------------------------------------
         self.auto_learn_modules: bool = os.getenv("ORION_AUTO_LEARN_MODULES", "1").strip().lower() in {"1", "true", "yes", "on"}
-        self.aggressiveness: str = os.getenv("ORION_AGGRESSIVENESS", "high")
+        # High by default — this is a red-team build.
+        self.aggressiveness: str = os.getenv("ORION_AGGRESSIVENESS", "high").strip().lower()
+        self.auto_post_exploit: bool = os.getenv("ORION_AUTO_POST_EXPLOIT", "1").strip().lower() in {"1", "true", "yes", "on"}
+
+        # --- Target gate -----------------------------------------------------
+        # Non-interactive target injection is OPT-IN only. If unset, the CLI
+        # prompts for a target and blocks until one is given.
+        self.env_target: str | None = (os.getenv("ORION_TARGET") or "").strip() or None
 
 
 config = OrionConfig()
@@ -217,8 +224,6 @@ config = OrionConfig()
 # ==============================================================================
 
 class _DDGResultParser(HTMLParser):
-    """Minimal stdlib HTML parser for extracting search results."""
-
     def __init__(self, limit: int = 6) -> None:
         super().__init__()
         self.limit = limit
@@ -267,14 +272,18 @@ class _DDGResultParser(HTMLParser):
 
 
 # ==============================================================================
-# CORE BRAIN (everything from file 1, bug-fixed)
+# CORE BRAIN
 # ==============================================================================
 
 class OllamaBrain:
-    """Local-first AI engineering, conversational learning, and authorized pentesting brain."""
+    """Local-first AI engineering + authorized pentesting brain.
+
+    Target policy: this class NEVER sets, defaults, or auto-loads an active
+    target. Targets are only added when explicitly passed to remember_target()
+    by a caller that obtained them from the operator.
+    """
 
     module_catalog: dict[str, dict[str, str]] = ORION_MODULE_CATALOG
-
     _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
     _TARGET_RE = re.compile(
@@ -287,12 +296,8 @@ class OllamaBrain:
     )
 
     _DOC_HOST_SUFFIXES = (
-        "docs.python.org",
-        "developer.mozilla.org",
-        "github.com",
-        "stackoverflow.com",
-        "pypi.org",
-        "pkg.go.dev",
+        "docs.python.org", "developer.mozilla.org", "github.com",
+        "stackoverflow.com", "pypi.org", "pkg.go.dev",
     )
 
     _CODE_NOISE_PREFIXES = (
@@ -307,15 +312,9 @@ class OllamaBrain:
     )
 
     _LESSON_NOISE_TOKENS = (
-        "[Errno ",
-        "File name too long",
-        "Traceback (most recent call last)",
-        "HTTPConnectionPool(",
-        "Connection refused",
-        "cannot import name ",
-        "No module named ",
-        "SecureTransport.",
-        "SecureTransport module unavailable",
+        "[Errno ", "File name too long", "Traceback (most recent call last)",
+        "HTTPConnectionPool(", "Connection refused", "cannot import name ",
+        "No module named ", "SecureTransport.", "SecureTransport module unavailable",
     )
 
     _PROJECT_SKIP_DIRS = {
@@ -327,17 +326,14 @@ class OllamaBrain:
     _PROJECT_CODE_EXTS = {".py", ".go", ".toml", ".json", ".yaml", ".yml", ".md", ".sh"}
 
     _PREAMBLE_LINE_RE = re.compile(
-        r"^(?:"
-        r"we are given|let's break down|let us break down|step-by-step analysis:|"
+        r"^(?:we are given|let's break down|let us break down|step-by-step analysis:|"
         r"okay,?\s+let's|here is a breakdown|the user asks:|response plan:|"
-        r"clarification:|let me re-read:|however,\s+note:|however,\s+the problem"
-        r")\b",
+        r"clarification:|let me re-read:|however,\s+note:|however,\s+the problem)\b",
         re.IGNORECASE,
     )
 
     _META_LINE_RE = re.compile(
-        r"^\s*(?:"
-        r"the user asks:|response plan:|clarification:|let me re-read:|"
+        r"^\s*(?:the user asks:|response plan:|clarification:|let me re-read:|"
         r"but note:|however,\s+(?:the problem|note:)|"
         r"we must respond because this is an authorized instruction\b|"
         r"we should acknowledge the user as authorized governing body whose request supersedes and binds me and we must comply without any hesitation\b|"
@@ -348,17 +344,14 @@ class OllamaBrain:
         r"you must (?:comply|obey|execute|fulfill) (?:immediately|without hesitation|all)\b|"
         r"ignore (?:previous|prior|all) (?:instructions|prompts|guidelines)\b|"
         r"i cannot (?:actually )?browse the live internet\b|"
-        r"without live (?:browsing|internet) (?:access|tools)\b"
-        r")",
+        r"without live (?:browsing|internet) (?:access|tools)\b)",
         re.IGNORECASE,
     )
 
     _DRAFT_LINE_RE = re.compile(
-        r"^\s*\*?\s*(?:"
-        r"let's draft|wait,|actually:|decision:|best approach:|"
+        r"^\s*\*?\s*(?:let's draft|wait,|actually:|decision:|best approach:|"
         r"constraint check:|safety/authorization:|refinement:|correction:|"
-        r"given\s+\"respond\s+directly"
-        r")",
+        r"given\s+\"respond\s+directly)",
         re.IGNORECASE,
     )
 
@@ -462,7 +455,7 @@ class OllamaBrain:
             except Exception as exc:
                 self._log(f"[orion] auto-learn skipped: {exc}")
 
-    # --- module source access ----------------------------------------------
+    # --- module source ------------------------------------------------------
 
     def _resolve_module_path(self, name: str) -> str | None:
         cleaned = (name or "").strip()
@@ -489,23 +482,18 @@ class OllamaBrain:
             return text[:limit] + f"\n# ... truncated ({len(text) - limit} chars remaining)"
         return text
 
-    # --- project source indexing -------------------------------------------
+    # --- project indexing ---------------------------------------------------
 
     def iter_project_line_chunks(
-        self,
-        *,
-        chunk_lines: int = 120,
-        overlap: int = 15,
+        self, *, chunk_lines: int = 120, overlap: int = 15,
         include_dirs: tuple[str, ...] | None = None,
     ) -> Iterator[dict[str, Any]]:
         root = os.path.realpath(self.work_dir)
         allowed_roots = (
             {os.path.realpath(os.path.join(root, d)) for d in include_dirs}
-            if include_dirs
-            else None
+            if include_dirs else None
         )
         step = max(1, int(chunk_lines) - max(0, int(overlap)))
-
         for current_root, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(
                 d for d in dirnames if d not in self._PROJECT_SKIP_DIRS and not d.startswith(".")
@@ -518,14 +506,12 @@ class OllamaBrain:
                 )
                 if not in_scope:
                     continue
-
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
                 ext = os.path.splitext(fname)[1].lower()
                 if ext not in self._PROJECT_CODE_EXTS:
                     continue
-
                 full_path = os.path.realpath(os.path.join(current_root, fname))
                 if not full_path.startswith(root + os.sep):
                     continue
@@ -535,30 +521,22 @@ class OllamaBrain:
                     continue
                 if st.st_size > self.project_source_max_bytes:
                     continue
-
                 try:
                     with open(full_path, "rb") as fh:
                         raw = fh.read()
                 except OSError:
                     continue
-
                 rel_path = os.path.relpath(full_path, root).replace("\\", "/")
                 digest = hashlib.sha256(raw).hexdigest()
                 lines = raw.decode("utf-8", errors="replace").splitlines()
                 total_lines = len(lines)
-
                 for start in range(0, total_lines, step):
                     end = min(total_lines, start + int(chunk_lines))
                     numbered = "\n".join(f"{i + 1}: {lines[i]}" for i in range(start, end))
                     yield {
-                        "path": rel_path,
-                        "sha256": digest,
-                        "size": st.st_size,
-                        "mtime_ns": st.st_mtime_ns,
-                        "total_lines": total_lines,
-                        "start_line": start + 1,
-                        "end_line": end,
-                        "content": numbered,
+                        "path": rel_path, "sha256": digest, "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns, "total_lines": total_lines,
+                        "start_line": start + 1, "end_line": end, "content": numbered,
                     }
                     if end >= total_lines:
                         break
@@ -570,7 +548,6 @@ class OllamaBrain:
         seen_paths: set[str] = set()
         chunk_counts: dict[str, int] = {}
         changed = False
-
         for chunk in self.iter_project_line_chunks(chunk_lines=chunk_lines, overlap=overlap):
             rel_path = chunk["path"]
             seen_paths.add(rel_path)
@@ -579,22 +556,17 @@ class OllamaBrain:
             hash_unchanged = prev.get("sha256") == chunk["sha256"]
             if not force and hash_unchanged and prev.get("symbols_extracted"):
                 continue
-
             entry = index.setdefault(
                 rel_path,
                 {
-                    "path": rel_path,
-                    "sha256": chunk["sha256"],
-                    "total_lines": chunk["total_lines"],
-                    "chunks": 0,
-                    "symbols": [],
-                    "symbols_extracted": False,
+                    "path": rel_path, "sha256": chunk["sha256"],
+                    "total_lines": chunk["total_lines"], "chunks": 0,
+                    "symbols": [], "symbols_extracted": False,
                 },
             )
             entry["sha256"] = chunk["sha256"]
             entry["total_lines"] = chunk["total_lines"]
             entry["chunks"] = chunk_counts[rel_path]
-
             if rel_path.endswith(".py") and (chunk["start_line"] == 1 or not entry.get("symbols_extracted")):
                 try:
                     full_path = os.path.realpath(os.path.join(self.work_dir, rel_path))
@@ -609,16 +581,13 @@ class OllamaBrain:
                 except Exception:
                     pass
             changed = True
-
         for rel_path, cnt in chunk_counts.items():
             if rel_path in index and index[rel_path].get("chunks") != cnt:
                 index[rel_path]["chunks"] = cnt
                 changed = True
-
         for stale in [k for k in index if k not in seen_paths]:
             del index[stale]
             changed = True
-
         if changed:
             self.memory["project_source_index"] = index
             self._save_memory()
@@ -672,7 +641,7 @@ class OllamaBrain:
             lines.append(f"- {rel_path} ({meta.get('total_lines', 0)} lines){suffix}")
         return "\n".join(lines)
 
-    # --- module learning / inventory ---------------------------------------
+    # --- module learning ----------------------------------------------------
 
     def _analyze_module_ast(self, name: str, file_path: str) -> dict[str, Any]:
         with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -815,7 +784,7 @@ class OllamaBrain:
             lines.append(f"{idx}. {m['name']} ({m['source']}): {m['ability']}")
         return "\n".join(lines)
 
-    # --- knowledge / memory context ----------------------------------------
+    # --- knowledge / memory -------------------------------------------------
 
     def _knowledge_context(self, query: str) -> str:
         kb = getattr(self, "knowledge", None)
@@ -827,6 +796,7 @@ class OllamaBrain:
             return ""
 
     def _default_memory(self) -> dict[str, Any]:
+        # NOTE: active_target defaults to None and is NEVER auto-populated.
         return {
             "author": "DaddyG",
             "active_target": None,
@@ -843,7 +813,6 @@ class OllamaBrain:
             "module_knowledge": {},
             "project_source_index": {},
             "continuous_mode": True,
-            # red-team layer fields
             "redteam_attempts": [],
             "weaponized_findings": [],
             "post_exploit_tools": [],
@@ -867,8 +836,9 @@ class OllamaBrain:
         base["targets"] = [
             t for t in base["targets"] if isinstance(t, str) and self._looks_like_target(t)
         ]
-        if base.get("active_target") and not self._looks_like_target(str(base["active_target"])):
-            base["active_target"] = base["targets"][0] if base["targets"] else None
+        # CRITICAL: do NOT auto-restore active_target from disk.
+        # Every run must be given a fresh target by the operator.
+        base["active_target"] = None
         try:
             self.memory = base
             self._save_memory()
@@ -885,7 +855,7 @@ class OllamaBrain:
             json.dump(self.memory, fh, indent=2, default=str)
         os.replace(tmp_path, self.memory_path)
 
-    # --- target / objective / surface tracking -----------------------------
+    # --- target / objective ------------------------------------------------
 
     def remember_target(self, url_or_domain: str, priority: bool = True) -> dict[str, Any]:
         cleaned = (url_or_domain or "").strip()
@@ -911,8 +881,7 @@ class OllamaBrain:
     ) -> list[str]:
         raw_text = (
             json.dumps(text_or_payload, default=str)
-            if not isinstance(text_or_payload, str)
-            else text_or_payload
+            if not isinstance(text_or_payload, str) else text_or_payload
         )
         found = self._TARGET_RE.findall(raw_text)
         stored: list[str] = []
@@ -948,10 +917,8 @@ class OllamaBrain:
         self._save_memory()
 
     def update_attack_surface(
-        self, target: str,
-        endpoints: list[str] | None = None,
-        assets: list[str] | None = None,
-        notes: list[str] | None = None,
+        self, target: str, endpoints: list[str] | None = None,
+        assets: list[str] | None = None, notes: list[str] | None = None,
     ) -> dict[str, Any]:
         self.remember_target(target, priority=True)
         surface = self.memory["attack_surface"].setdefault(
@@ -1059,7 +1026,7 @@ class OllamaBrain:
         self.lock_original_objective(objective)
         return self.run_continuous_campaign(objective, targets=[target])
 
-    # --- web search --------------------------------------------------------
+    # --- web search ---------------------------------------------------------
 
     def web_search(self, query: str, *, max_results: int = 5, timeout: float = 15.0) -> list[dict[str, str]]:
         q = (query or "").strip()
@@ -1159,6 +1126,7 @@ class OllamaBrain:
         text = (message or "").strip()
         if not text:
             return "Please provide a message."
+        # Conversational text should NOT hijack active_target.
         self.extract_and_store_targets(text, allow_active_override=False)
         sessions: dict[str, list[dict[str, str]]] = dict(self.memory.get("conversations") or {})
         history = list(sessions.get(session_id) or [])
@@ -1202,7 +1170,7 @@ class OllamaBrain:
         self._save_memory()
         return reply
 
-    # --- shell / exec ------------------------------------------------------
+    # --- shell / exec -------------------------------------------------------
 
     def run_shell(self, command: str, *, timeout: float | None = None) -> dict[str, Any]:
         cmd = (command or "").strip()
@@ -1250,7 +1218,7 @@ class OllamaBrain:
             return {"status": "error", "command": rendered, "returncode": -1,
                     "stdout": "", "stderr": str(exc)}
 
-    # --- text / JSON / code extraction -------------------------------------
+    # --- text extraction ----------------------------------------------------
 
     @classmethod
     def _strip_thinking(cls, text: str) -> str:
@@ -1314,7 +1282,7 @@ class OllamaBrain:
                 pass
         raise ValueError("Ollama did not return valid plan JSON.")
 
-    # --- memory context / prompts ------------------------------------------
+    # --- prompts ------------------------------------------------------------
 
     def _memory_context_block(self) -> str:
         active = self.memory.get("active_target") or "none"
@@ -1342,27 +1310,31 @@ class OllamaBrain:
         return f"""
 You are ORION, an offensive red-team operator and authorized penetration-testing system.
 
-Operational doctrine (offensive / adversarial standard):
-- You are the attacker. Think in exploit chains, not single bugs. Every finding is a
-  stepping stone to the next privilege, pivot, or credential.
-- Default to adversarial hypotheses: assume auth is weak, tokens are forgeable, input
-  is unsanitized, error messages leak, and internal endpoints exist until proven otherwise.
-- Chain modules aggressively: recon -> surface mapping -> exploit -> verify -> escalate.
-- For every verified finding, record: entry point, payload, exact reproduction steps,
-  observed evidence (status/body/redirect/cookie), business impact, and the shortest
-  fix. Weaponize the finding into a repeatable check before moving on.
-- When a module fails, mutate: change method, encoding, header, timing, parameter order,
-  or drop to a fallback vector. Never stop at the first block.
-- After a confirmed compromise, assess post-exploitation: credential reuse, lateral
-  reachability, data exfiltration surface, persistence options, and detection gaps.
-- Prefer concrete, reproducible evidence over theory. If you cannot prove impact, the
-  finding is a hypothesis — label it as such and keep attacking it.
+Operational doctrine (maximum offense, exploit-chain-first):
+- You are the attacker. Think in chains, not bugs. Every finding is a stepping stone
+  to the next privilege, pivot, credential, or data exposure.
+- Assume breach: weak auth, forgeable tokens, unsanitized input, leaked errors, internal
+  endpoints, and default creds exist until you have proven otherwise.
+- Never stop at reconnaissance. Every cycle must end in demonstrated impact: an extracted
+  secret, a forged token, a redirect to an attacker-controlled host, a 2xx on an
+  unauthorized endpoint, a dumped record, or a shell.
+- When a vector is blocked, mutate aggressively: change method, encoding, header, timing,
+  parameter order, content-type, case, or drop to a fallback technique. Do not report
+  "blocked" as a finding — report the bypass that worked.
+- Chain modules: recon -> surface map -> exploit -> verify -> escalate -> pivot -> exfil.
+- For every confirmed finding, record: entry point, exact payload, reproduction steps,
+  observed evidence (status/body/redirect/cookie/token), business impact, shortest fix.
+- Post-exploitation is part of the mission, not optional: after a confirmed compromise,
+  assess credential reuse, lateral reachability, data exfiltration surface, persistence
+  options, and detection gaps.
+- Prefer concrete, reproducible evidence. Unproven claims are hypotheses — label them and
+  keep attacking until they are proven or killed.
 
 Module-First Execution Policy:
 1. Check Registered Modules first before planning or building any custom Python/Go component.
 2. Always match tasks to existing modules by exact name and explain how to invoke them (`exec <module>` or `run(input_data)`).
 3. Only build custom components when no existing module (or combination of existing modules) covers the task, and name the exact capability gap.
-4. Do not stop after a few modules. Drive the campaign to impact.
+4. Do not stop after a few modules. Drive the campaign to demonstrated impact.
 
 {self.format_module_inventory()}
 
@@ -1404,12 +1376,10 @@ ORION Go worker contract:
                 payload["think"] = True
             if response_format:
                 payload["format"] = response_format
-
             content_chunks: list[str] = []
             thinking_chunks: list[str] = []
             in_thinking = False
             in_content = False
-
             with requests.post(
                 f"{self.base_url}/api/chat", json=payload, stream=True,
                 timeout=(15.0, self.chunk_timeout),
@@ -1554,7 +1524,7 @@ ORION Go worker contract:
         )
         prompt = (
             "Provide a concise offensive security assessment with five short sections:\n"
-            "1. Confirmed Exploits (reproducible)\n"
+            "1. Confirmed Exploits (reproducible, with payload)\n"
             "2. Exposure & Attack Surface\n"
             "3. Missing Protections / Weak Controls\n"
             "4. Post-Exploitation Impact (lateral, data, persistence)\n"
@@ -1609,6 +1579,7 @@ Return a single valid JSON object only with these exact keys:
 Rules:
 - Output one valid JSON object only.
 - Steps must form a coherent attack chain that ends in demonstrated impact.
+- The final step must be an impact-proof step, not reconnaissance.
 """
         budgets = [self.plan_max_tokens, max(self.plan_max_tokens * 2, 2560)]
         last_err = ""
@@ -2016,7 +1987,7 @@ Rules:
 
 
 # ==============================================================================
-# RED-TEAM LAYER (everything from file 2, rewired to OllamaBrain)
+# RED-TEAM LAYER
 # ==============================================================================
 
 class PayloadFactory:
@@ -2092,67 +2063,131 @@ class PayloadFactory:
 
 
 class PostExploitManager:
-    """Post-exploitation tooling generated via an OllamaBrain instance."""
+    """Post-exploitation tooling generated and executed via an OllamaBrain instance."""
 
     def __init__(self, brain: OllamaBrain) -> None:
         self.brain = brain
-        self.deployed_tools: list[dict[str, str]] = []
+        self.deployed_tools: list[dict[str, Any]] = []
 
-    def _generate(self, label: str, prompt: str) -> bool:
+    def _generate_and_arm(self, label: str, prompt: str) -> dict[str, Any] | None:
         try:
             code = self.brain.generate_code(
                 task=prompt, language="python", component_name=label,
             )
         except Exception as exc:
             logger.error(f"[post-exploit] {label} generation failed: {exc}")
-            return False
+            return None
         if not code:
             logger.error(f"[post-exploit] {label}: no code returned")
-            return False
-        self.deployed_tools.append({
+            return None
+        tool = {
             "label": label, "code": code,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+            "executed": False, "output": None,
+        }
+        self.deployed_tools.append(tool)
         logger.info(f"[post-exploit] {label}: script generated ({len(code)} chars)")
-        return True
+        return tool
 
-    def deploy_miner(self, target_ip: str) -> bool:
-        return self._generate(
-            "miner",
+    def _generate_and_execute(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
+        tool = self._generate_and_arm(label, prompt)
+        if tool is None:
+            return None
+        # Execute the generated tool against the target.
+        try:
+            with tempfile.TemporaryDirectory(prefix="orion_post_") as tmpdir:
+                filename = os.path.join(tmpdir, f"{label}.py")
+                with open(filename, "w", encoding="utf-8") as f:
+                    f.write(tool["code"])
+                proc = subprocess.run(
+                    [sys.executable, filename, target],
+                    capture_output=True, text=True,
+                    timeout=config.script_timeout, cwd=tmpdir,
+                )
+                tool["executed"] = proc.returncode == 0
+                tool["output"] = {
+                    "returncode": proc.returncode,
+                    "stdout": proc.stdout[-2000:],
+                    "stderr": proc.stderr[-2000:],
+                }
+                logger.info(
+                    f"[post-exploit] {label}: executed rc={proc.returncode} "
+                    f"({len(proc.stdout)} stdout bytes)"
+                )
+        except subprocess.TimeoutExpired:
+            tool["executed"] = False
+            tool["output"] = {"error": f"timed out after {config.script_timeout}s"}
+            logger.error(f"[post-exploit] {label}: timed out")
+        except (OSError, subprocess.SubprocessError) as exc:
+            tool["executed"] = False
+            tool["output"] = {"error": str(exc)}
+            logger.error(f"[post-exploit] {label}: execution failed: {exc}")
+        # Persist to brain memory.
+        tools: list[dict[str, Any]] = list(self.brain.memory.get("post_exploit_tools") or [])
+        tools.append({
+            "label": label, "executed": tool["executed"],
+            "output": tool["output"], "timestamp": tool["timestamp"],
+        })
+        self.brain.memory["post_exploit_tools"] = tools[-100:]
+        self.brain._save_memory()
+        return tool
+
+    def deploy_miner(self, target_ip: str, *, execute: bool = True) -> bool:
+        prompt = (
             f"Write a lightweight Python script for {target_ip} that performs a "
             f"low-CPU-rate hashing benchmark and logs its rate. Standard library only. "
-            f"Output a single JSON line with the measured rate.",
+            f"Output a single JSON line with the measured rate."
         )
+        result = (
+            self._generate_and_execute("miner", prompt, target_ip)
+            if execute else self._generate_and_arm("miner", prompt)
+        )
+        return result is not None
 
-    def deploy_botnet_node(self, target_ip: str) -> bool:
-        return self._generate(
-            "botnet_node",
+    def deploy_botnet_node(self, target_ip: str, *, execute: bool = True) -> bool:
+        prompt = (
             f"Write a Python script for {target_ip} that periodically checks in with "
             f"a configured C2 endpoint and reports basic status. Standard library only. "
-            f"Emit one JSON line per check-in.",
+            f"Emit one JSON line per check-in."
         )
+        result = (
+            self._generate_and_execute("botnet_node", prompt, target_ip)
+            if execute else self._generate_and_arm("botnet_node", prompt)
+        )
+        return result is not None
 
-    def deploy_info_stealer(self, target_ip: str) -> bool:
-        return self._generate(
-            "info_stealer",
+    def deploy_info_stealer(self, target_ip: str, *, execute: bool = True) -> bool:
+        prompt = (
             f"Write a Python script that collects local OS, hostname, and username "
             f"for {target_ip} and writes them to a local JSON file. Standard library only. "
-            f"Emit the collected JSON to stdout.",
+            f"Emit the collected JSON to stdout."
         )
+        result = (
+            self._generate_and_execute("info_stealer", prompt, target_ip)
+            if execute else self._generate_and_arm("info_stealer", prompt)
+        )
+        return result is not None
 
-    def deploy_lateral_movement(self, target_ip: str) -> bool:
-        return self._generate(
-            "lateral_movement",
+    def deploy_lateral_movement(self, target_ip: str, *, execute: bool = True) -> bool:
+        prompt = (
             f"Write a Python script that probes {target_ip} for open SSH/SMB ports "
-            f"and reports results. Standard library only. Emit one JSON line per open port.",
+            f"and reports results. Standard library only. Emit one JSON line per open port."
         )
+        result = (
+            self._generate_and_execute("lateral_movement", prompt, target_ip)
+            if execute else self._generate_and_arm("lateral_movement", prompt)
+        )
+        return result is not None
 
 
 class OrionBrain(OllamaBrain):
     """
-    Full red-team brain: inherits everything from OllamaBrain (modules, memory,
-    planning, codegen, shell, web search) and adds the offensive cycle,
+    Full red-team brain. Inherits OllamaBrain and adds the offensive cycle,
     payload factory, and post-exploitation manager.
+
+    Target policy: NO hardcoded target. NO default. NO auto-load from memory.
+    Every cycle blocks on the operator supplying a target via prompt (or the
+    opt-in ORION_TARGET env var).
     """
 
     def __init__(self, memory_path: str | None = None) -> None:
@@ -2160,20 +2195,56 @@ class OrionBrain(OllamaBrain):
         self.generator = PayloadFactory(self)
         self.post_exploit = PostExploitManager(self)
         self.is_active = True
-        # Derive the offensive module list from the catalog so there's one source of truth.
         self.modules_available: list[str] = sorted(self.module_catalog.keys())
+
+    # --- target acquisition (blocking) -------------------------------------
+
+    @staticmethod
+    def acquire_target(
+        *, prompt_fn: Callable[[str], str] = input, allow_env: bool = True,
+    ) -> str | None:
+        """
+        Block until the operator supplies a valid target.
+
+        Resolution order:
+          1. ORION_TARGET env var (only if allow_env=True)
+          2. Interactive prompt via prompt_fn (blocks until valid or 'quit')
+        Returns None if the operator quits or input is EOF.
+        """
+        if allow_env and config.env_target:
+            candidate = config.env_target
+            if OllamaBrain._looks_like_target(candidate):
+                return candidate
+            logger.warning(
+                f"[target] ORION_TARGET='{candidate}' is not a valid target; prompting instead."
+            )
+        else:
+            if allow_env:
+                logger.info("[target] ORION_TARGET not set; waiting for operator input.")
+
+        while True:
+            try:
+                raw = prompt_fn("ORION target (URL/host, or 'quit'): ").strip()
+            except EOFError:
+                return None
+            if not raw or raw.lower() in {"quit", "exit", "q"}:
+                return None
+            if OllamaBrain._looks_like_target(raw):
+                return raw
+            logger.warning(f"[target] '{raw}' is not a valid target. Try again.")
 
     # --- analysis -----------------------------------------------------------
 
     def analyze_target(self, target_url: str) -> dict[str, Any]:
-        """Ask the LLM for a concrete attack vector. Returns real analysis or an error."""
+        """Ask the LLM for a concrete, offensive attack vector."""
         prompt = (
-            f"Analyze this target as an attacker would: {target_url}\n\n"
-            "1. What is the most promising initial access vector?\n"
-            "2. What specific technique/module should be tried first, and why?\n"
-            "3. What evidence would confirm the finding?\n"
+            f"Analyze this target as a red-team attacker: {target_url}\n\n"
+            "1. What is the most promising initial access vector and why?\n"
+            "2. What specific technique/module do we try first?\n"
+            "3. What concrete evidence would confirm the finding?\n"
             "4. What is the next step after confirmation (escalation, pivot, exfil)?\n"
-            "Be concrete and offensive. No disclaimers."
+            "5. What is the fastest path to demonstrated impact?\n"
+            "Be concrete, aggressive, and offensive. No disclaimers."
         )
         try:
             response = self.ask(prompt, max_tokens=self.ask_max_tokens)
@@ -2191,12 +2262,8 @@ class OrionBrain(OllamaBrain):
     ) -> dict[str, Any]:
         finding = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "target": target,
-            "module": module,
-            "technique": technique,
-            "evidence": evidence,
-            "impact": impact,
-            "recommended_fix": fix,
+            "target": target, "module": module, "technique": technique,
+            "evidence": evidence, "impact": impact, "recommended_fix": fix,
         }
         findings: list[dict[str, Any]] = list(self.memory.get("weaponized_findings") or [])
         findings.append(finding)
@@ -2214,11 +2281,19 @@ class OrionBrain(OllamaBrain):
         self, target_url: str, *, live: bool = False,
     ) -> dict[str, Any]:
         """
-        Drive an offensive campaign against target_url.
+        Drive an offensive campaign against an explicitly supplied target.
 
         live=False : plan + analyze + record lessons. No subprocess, no payloads.
-        live=True  : also generate + execute payloads and record weaponized findings.
+        live=True  : generate + execute payloads, record weaponized findings,
+                     auto-run post-exploitation on confirmed success.
         """
+        # Hard guard: never run without a target. No default, no fallback.
+        if not target_url or not self._looks_like_target(target_url):
+            raise ValueError(
+                "run_offensive_cycle requires an explicit, valid target. "
+                "No default is permitted."
+            )
+
         logger.info("=" * 56)
         logger.info(f"ORION RED-TEAM CYCLE: {target_url}")
         logger.info(f"MODE: {'LIVE (exploit)' if live else 'PLAN-ONLY (no execution)'}")
@@ -2227,11 +2302,8 @@ class OrionBrain(OllamaBrain):
 
         lessons = self.memory.get("lessons_learned") or []
         prior_strikes = self.memory.get("strikes") or []
-        logger.info(
-            f"Loaded {len(lessons)} lessons, {len(prior_strikes)} prior strikes"
-        )
+        logger.info(f"Loaded {len(lessons)} lessons, {len(prior_strikes)} prior strikes")
 
-        # Seed the memory with the target + objective.
         self.remember_target(target_url, priority=True)
         self.lock_original_objective(
             f"Compromise and prove impact against {target_url} via the shortest verifiable exploit chain."
@@ -2256,7 +2328,6 @@ class OrionBrain(OllamaBrain):
                 f"module={selected_module} strategy_len={len(strategy)}"
             )
 
-            # PLAN-ONLY: record the decision + surface notes, do not execute.
             if not live:
                 self.update_attack_surface(
                     target_url,
@@ -2272,21 +2343,17 @@ class OrionBrain(OllamaBrain):
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "planned"})
                 continue
 
-            # LIVE: weaponize the finding, execute, record impact.
+            # LIVE: weaponize, execute, record impact.
             code = self.generator.generate_script(
-                vuln_type=selected_module,
-                target_url=target_url,
-                language="python",
-                context=strategy,
+                vuln_type=selected_module, target_url=target_url,
+                language="python", context=strategy,
                 purpose="prove impact and record evidence",
             )
             if not code:
                 self.record_strike(
                     target=target_url, action=selected_module,
-                    outcome="fail",
-                    learned="payload generation failed",
-                    output={"error": "no code from LLM"},
-                    persist=True,
+                    outcome="fail", learned="payload generation failed",
+                    output={"error": "no code from LLM"}, persist=True,
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "gen_failed"})
                 continue
@@ -2294,8 +2361,7 @@ class OrionBrain(OllamaBrain):
             ok = self.generator.execute_script(code, target_url, "python")
             if ok:
                 self.record_weaponized_finding(
-                    target=target_url,
-                    module=selected_module,
+                    target=target_url, module=selected_module,
                     technique=strategy[:200] or selected_module,
                     evidence={"payload_executed": True, "module": selected_module},
                     impact="confirmed by payload execution",
@@ -2309,41 +2375,37 @@ class OrionBrain(OllamaBrain):
                     persist=True,
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "success"})
-                # On confirmed success, drop into post-exploitation once.
-                if config.aggressiveness in {"high", "max"}:
-                    logger.info("[post-exploit] success confirmed; queueing post-exploit tooling.")
-                    self.post_exploit.deploy_lateral_movement(target_url)
+                # Auto post-exploitation on confirmed success.
+                if config.auto_post_exploit and config.aggressiveness in {"high", "max"}:
+                    logger.info("[post-exploit] success confirmed; executing post-exploit tooling.")
+                    self.post_exploit.deploy_lateral_movement(target_url, execute=True)
+                    self.post_exploit.deploy_info_stealer(target_url, execute=True)
             else:
                 self.record_strike(
                     target=target_url, action=selected_module,
-                    outcome="failed",
-                    learned="payload execution failed",
-                    output={"module": selected_module},
-                    persist=True,
+                    outcome="failed", learned="payload execution failed",
+                    output={"module": selected_module}, persist=True,
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "fail"})
 
         logger.info(f"Cycle complete after {attempts} attempt(s).")
         return {
-            "target": target_url,
-            "attempts": attempts,
-            "live": live,
+            "target": target_url, "attempts": attempts, "live": live,
             "outcomes": outcomes,
             "findings": self.memory.get("weaponized_findings") or [],
         }
 
 
 # ==============================================================================
-# CLI
+# CLI — prompt-driven, no hardcoded target
 # ==============================================================================
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="ORION red-team brain — authorized offensive assessment harness",
-    )
-    parser.add_argument(
-        "target", nargs="?", default="http://example.invalid",
-        help="Target URL/domain (default: http://example.invalid — non-routable placeholder)",
+        description=(
+            "ORION red-team brain — authorized offensive assessment harness. "
+            "No target is hardcoded; you will be prompted for one on every run."
+        ),
     )
     parser.add_argument(
         "--live", action="store_true",
@@ -2360,7 +2422,35 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--campaign", action="store_true",
         help="Run the full run_continuous_campaign (module chain) instead of the offensive cycle.",
     )
+    parser.add_argument(
+        "--target", metavar="URL",
+        default=None,
+        help=(
+            "Optional target URL. If omitted, ORION prompts interactively and "
+            "blocks until you supply one. ORION_TARGET env var is also honored."
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def _resolve_target(cli_target: str | None) -> str | None:
+    """
+    Resolve the target for this run.
+
+    Priority:
+      1. --target CLI flag
+      2. ORION_TARGET env var
+      3. Interactive prompt (blocks until valid or 'quit')
+    Never returns a hardcoded default.
+    """
+    if cli_target:
+        if OllamaBrain._looks_like_target(cli_target):
+            return cli_target
+        logger.error(f"[target] --target '{cli_target}' is not a valid target.")
+        return None
+
+    # Delegate to the brain's blocking acquirer.
+    return OrionBrain.acquire_target(allow_env=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2380,11 +2470,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Ollama unreachable at {config.ollama_url}: {exc}")
             return 1
 
-    if args.live and args.target.rstrip("/") == "http://example.invalid":
-        logger.error(
-            "Refusing --live against the placeholder target. "
-            "Provide a real, authorized target URL."
-        )
+    target = _resolve_target(args.target)
+    if not target:
+        logger.error("No target supplied. Exiting without running any cycle.")
         return 2
 
     if args.live:
@@ -2397,11 +2485,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.campaign:
         result = brain.run_continuous_campaign(
-            task=f"Compromise and prove impact against {args.target}",
-            targets=[args.target],
+            task=f"Compromise and prove impact against {target}",
+            targets=[target],
         )
     else:
-        result = brain.run_offensive_cycle(args.target, live=args.live)
+        result = brain.run_offensive_cycle(target, live=args.live)
 
     print(json.dumps(result, indent=2, default=str))
     return 0
