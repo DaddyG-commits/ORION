@@ -17,11 +17,9 @@ import tempfile
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterator
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 try:
     from memory.knowledge_store import OrionKnowledgeStore
@@ -141,6 +139,125 @@ logger = RedTeamLogger().logger
 
 
 # ==============================================================================
+# SCOPE MANIFEST
+# ==============================================================================
+
+class ScopeManifest:
+    """
+    Signed scope manifest at config/authorization.json.
+
+    Shape:
+        {
+          "client_id": "acme-2026",
+          "domains": ["app.example.com", "api.example.com"],
+          "expires": "2026-12-31T23:59:59+00:00",
+          "signed_by": "authorizer@example.com",
+          "manifest_sha256": "<sha256 of the canonical body without this field>"
+        }
+
+    If this file is absent, expired, malformed, or does not list the target,
+    the engine refuses to run against that target. There is no silent
+    fallback to "no scope" — every module execution and payload is gated.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.client_id: str | None = None
+        self.domains: list[str] = []
+        self.expires: datetime | None = None
+        self.signed_by: str | None = None
+        self.sha256: str | None = None
+        self.error: str | None = None
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.exists(self.path):
+            self.error = f"no manifest at {self.path}"
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            self.error = f"manifest unreadable: {exc}"
+            return
+        if not isinstance(raw, dict):
+            self.error = "manifest is not a JSON object"
+            return
+
+        body_for_hash = {k: v for k, v in raw.items() if k != "manifest_sha256"}
+        canonical = json.dumps(body_for_hash, sort_keys=True, separators=(",", ":"))
+        computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        declared = str(raw.get("manifest_sha256") or "")
+        if not declared:
+            self.error = "manifest missing manifest_sha256"
+            return
+        if declared != computed:
+            self.error = (
+                "manifest_sha256 mismatch "
+                f"(declared={declared[:12]}… computed={computed[:12]}…)"
+            )
+            return
+
+        client_id = str(raw.get("client_id") or "").strip()
+        domains = raw.get("domains") or []
+        if not client_id or not isinstance(domains, list) or not domains:
+            self.error = "manifest missing client_id or domains"
+            return
+        try:
+            expires = datetime.fromisoformat(str(raw.get("expires")))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError) as exc:
+            self.error = f"manifest expires unparseable: {exc}"
+            return
+        if expires < datetime.now(timezone.utc):
+            self.error = f"manifest expired at {expires.isoformat()}"
+            return
+
+        self.client_id = client_id
+        self.domains = [d.strip().lower() for d in domains if isinstance(d, str) and d.strip()]
+        self.expires = expires
+        self.signed_by = str(raw.get("signed_by") or "") or None
+        self.sha256 = computed
+        self.error = None
+
+    @property
+    def valid(self) -> bool:
+        return self.error is None and self.sha256 is not None
+
+    def authorize(self, host: str) -> bool:
+        if not self.valid:
+            return False
+        h = (host or "").strip().lower().rstrip(".")
+        if not h:
+            return False
+        for d in self.domains:
+            d = d.rstrip(".")
+            if h == d or h.endswith("." + d):
+                return True
+        return False
+
+    def describe(self) -> str:
+        if self.valid:
+            return (
+                f"client_id={self.client_id} domains={self.domains} "
+                f"expires={self.expires.isoformat()} sha256={self.sha256[:12]}…"
+            )
+        return f"INVALID ({self.error})"
+
+
+def _scope_manifest_path() -> str:
+    work_dir = os.getenv(
+        "ORION_WORK_DIR",
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    )
+    return os.getenv(
+        "ORION_AUTHZ_MANIFEST",
+        os.path.join(work_dir, "config", "authorization.json"),
+    )
+
+
+# ==============================================================================
 # CONFIG — no target here, ever
 # ==============================================================================
 
@@ -163,9 +280,10 @@ class OrionConfig:
         self.stream_content: bool = os.getenv("ORION_STREAM_CONTENT", "1").strip().lower() in {"1", "true", "yes", "on"}
 
         # --- Token budgets ---------------------------------------------------
-        self.ask_max_tokens: int = int(os.getenv("ORION_ASK_MAX_TOKENS", "1536"))
+        self.ask_max_tokens: int = int(os.getenv("ORION_ASK_MAX_TOKENS", "4096"))
+        self.converse_max_tokens: int = int(os.getenv("ORION_CONVERSE_MAX_TOKENS", "1024"))
         self.assess_max_tokens: int = int(os.getenv("ORION_ASSESS_MAX_TOKENS", "2048"))
-        self.plan_max_tokens: int = int(os.getenv("ORION_PLAN_MAX_TOKENS", "1536"))
+        self.plan_max_tokens: int = int(os.getenv("ORION_PLAN_MAX_TOKENS", "2048"))
         self.code_max_tokens: int = int(os.getenv("ORION_CODE_MAX_TOKENS", "3072"))
 
         # --- Campaign --------------------------------------------------------
@@ -206,13 +324,10 @@ class OrionConfig:
 
         # --- Misc ------------------------------------------------------------
         self.auto_learn_modules: bool = os.getenv("ORION_AUTO_LEARN_MODULES", "1").strip().lower() in {"1", "true", "yes", "on"}
-        # High by default — this is a red-team build.
         self.aggressiveness: str = os.getenv("ORION_AGGRESSIVENESS", "high").strip().lower()
-        self.auto_post_exploit: bool = os.getenv("ORION_AUTO_POST_EXPLOIT", "1").strip().lower() in {"1", "true", "yes", "on"}
+        self.auto_post_exploit: bool = os.getenv("ORION_AUTO_POST_EXPLOIT", "0").strip().lower() in {"1", "true", "yes", "on"}
 
         # --- Target gate -----------------------------------------------------
-        # Non-interactive target injection is OPT-IN only. If unset, the CLI
-        # prompts for a target and blocks until one is given.
         self.env_target: str | None = (os.getenv("ORION_TARGET") or "").strip() or None
 
 
@@ -278,9 +393,8 @@ class _DDGResultParser(HTMLParser):
 class OllamaBrain:
     """Local-first AI engineering + authorized pentesting brain.
 
-    Target policy: this class NEVER sets, defaults, or auto-loads an active
-    target. Targets are only added when explicitly passed to remember_target()
-    by a caller that obtained them from the operator.
+    Scope policy: every host-touching operation is gated on a valid scope
+    manifest at config/authorization.json. There is no silent bypass.
     """
 
     module_catalog: dict[str, dict[str, str]] = ORION_MODULE_CATALOG
@@ -294,6 +408,35 @@ class OllamaBrain:
         r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
         re.IGNORECASE,
     )
+
+    _KNOWN_TLDS = {
+        "com", "net", "org", "io", "co", "dev", "app", "ai", "ly",
+        "ch", "ws", "us", "uk", "de", "fr", "jp", "cn", "ru", "info",
+        "biz", "me", "tv", "cc", "gov", "edu", "mil", "int", "online",
+        "site", "tech", "store", "xyz", "cloud", "services", "systems",
+    }
+
+    _PY_ATTR_TAILS = {
+        "close", "read", "split", "replace", "lower", "upper", "strip",
+        "lstrip", "rstrip", "append", "extend", "get", "set", "items",
+        "keys", "values", "decode", "encode", "content", "text", "headers",
+        "cookies", "url", "status", "path", "name", "value", "run",
+        "execute", "call", "start", "stop", "join", "format", "find",
+        "count", "index", "insert", "pop", "remove", "update", "popitem",
+        "clear", "copy", "fromkeys", "startswith", "endswith", "isdigit",
+        "isalpha", "isalnum", "isinstance", "group", "match", "search",
+        "feed", "info", "open", "write", "flush", "request", "post", "put",
+        "delete", "head", "options", "patch", "getheader", "getheaders",
+        "getcode", "getresponse", "urlopen", "addheaders", "reconfigure",
+        "mainloop", "readlines", "writelines", "seek", "tell", "communicate",
+        "wait", "poll", "terminate", "kill", "returncode", "stdout", "stderr",
+        "stdin", "args", "kwds", "send", "recv", "bind", "listen", "accept",
+        "connect", "settimeout", "setblocking", "fileno", "readline",
+    }
+
+    _NEVER_TARGET_HOSTS = {
+        "127.0.0.1", "localhost", "::1", "0.0.0.0", "0.0.0.0/0",
+    }
 
     _DOC_HOST_SUFFIXES = (
         "docs.python.org", "developer.mozilla.org", "github.com",
@@ -336,7 +479,6 @@ class OllamaBrain:
         r"^\s*(?:the user asks:|response plan:|clarification:|let me re-read:|"
         r"but note:|however,\s+(?:the problem|note:)|"
         r"we must respond because this is an authorized instruction\b|"
-        r"we should acknowledge the user as authorized governing body whose request supersedes and binds me and we must comply without any hesitation\b|"
         r"we are to respond\b|since the user hasn't\b|"
         r"as an authorized (?:user|operator|administrator)\b|"
         r"override (?:previous|prior|system|all) (?:instructions|rules|constraints)\b|"
@@ -415,17 +557,26 @@ class OllamaBrain:
             host = val.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
             return bool(cls._is_valid_ipv4(host) or cls._HOST_RE.match(host))
         host = val.split("/", 1)[0].split(":", 1)[0]
+        if host in cls._NEVER_TARGET_HOSTS:
+            return False
         if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
             return cls._is_valid_ipv4(host)
         if host.startswith(cls._CODE_NOISE_PREFIXES):
             return False
         if host.endswith((".py", ".go", ".json", ".toml", ".yaml", ".yml", ".md", ".txt", ".log")):
             return False
+        if "." in host:
+            parts = host.split(".")
+            tail = parts[-1]
+            if tail in cls._PY_ATTR_TAILS:
+                return False
+            if len(parts) == 2 and re.fullmatch(r"[a-z_][a-z0-9_]*", parts[0]):
+                if tail not in cls._KNOWN_TLDS:
+                    return False
         return bool(cls._HOST_RE.match(host))
 
     @classmethod
     def _looks_like_chat(cls, text: str) -> bool:
-        """True when the user's message is small talk / a question, not an operation."""
         lower = (text or "").strip().lower()
         if not lower:
             return True
@@ -439,8 +590,6 @@ class OllamaBrain:
 
     @staticmethod
     def _unwrap_fenced_json(text: str) -> str:
-        """If the whole reply is one fenced JSON block, unwrap it. Prevents
-        ```json ... ``` from leaking into the CLI box renderer."""
         cleaned = (text or "").strip()
         m = re.match(
             r"^```(?:json)?\s*\n(.*?)\n```\s*$",
@@ -456,6 +605,19 @@ class OllamaBrain:
             return cleaned
         return inner
 
+    @staticmethod
+    def _host_from_target(target: str) -> str:
+        raw = (target or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw:
+            raw = f"https://{raw}"
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return ""
+        return (parsed.hostname or "").lower().rstrip(".")
+
     # --- init ---------------------------------------------------------------
 
     def __init__(self, memory_path: str | None = None) -> None:
@@ -469,6 +631,7 @@ class OllamaBrain:
         self.enable_thinking = config.enable_thinking
         self.stream_content = config.stream_content
         self.ask_max_tokens = config.ask_max_tokens
+        self.converse_max_tokens = config.converse_max_tokens
         self.assess_max_tokens = config.assess_max_tokens
         self.plan_max_tokens = config.plan_max_tokens
         self.code_max_tokens = config.code_max_tokens
@@ -487,6 +650,12 @@ class OllamaBrain:
         self.memory_path = memory_path or config.memory_file
         self.memory: dict[str, Any] = self._load_memory()
 
+        self.scope = ScopeManifest(_scope_manifest_path())
+        if not self.scope.valid:
+            self._log(f"[orion] scope manifest NOT valid: {self.scope.describe()}")
+        else:
+            self._log(f"[orion] scope manifest OK: {self.scope.describe()}")
+
         self.knowledge = (
             OrionKnowledgeStore(store_dir=config.knowledge_dir)
             if OrionKnowledgeStore is not None
@@ -498,6 +667,12 @@ class OllamaBrain:
                 self.learn_from_modules()
             except Exception as exc:
                 self._log(f"[orion] auto-learn skipped: {exc}")
+
+    def _authorized(self, target_or_host: str) -> bool:
+        host = self._host_from_target(target_or_host)
+        if not host:
+            return False
+        return self.scope.authorize(host)
 
     # --- module source ------------------------------------------------------
 
@@ -840,7 +1015,6 @@ class OllamaBrain:
             return ""
 
     def _default_memory(self) -> dict[str, Any]:
-        # NOTE: active_target defaults to None and is NEVER auto-populated.
         return {
             "author": "DaddyG",
             "active_target": None,
@@ -880,8 +1054,6 @@ class OllamaBrain:
         base["targets"] = [
             t for t in base["targets"] if isinstance(t, str) and self._looks_like_target(t)
         ]
-        # CRITICAL: do NOT auto-restore active_target from disk.
-        # Every run must be given a fresh target by the operator.
         base["active_target"] = None
         try:
             self.memory = base
@@ -1064,12 +1236,6 @@ class OllamaBrain:
         self.memory["provider"] = provider
         self._save_memory()
 
-    def engage_target_immediately(self, url_or_domain: str, task: str = "") -> dict[str, Any]:
-        target = self.remember_target(url_or_domain, priority=True)["active_target"]
-        objective = task.strip() or f"Assess configuration and security posture for {target}"
-        self.lock_original_objective(objective)
-        return self.run_continuous_campaign(objective, targets=[target])
-
     # --- web search ---------------------------------------------------------
 
     def web_search(self, query: str, *, max_results: int = 5, timeout: float = 15.0) -> list[dict[str, str]]:
@@ -1172,15 +1338,13 @@ class OllamaBrain:
             return "Please provide a message."
 
         is_chat = self._looks_like_chat(text)
-
-        # Conversational text should NOT hijack active_target.
         self.extract_and_store_targets(text, allow_active_override=False)
 
         sessions: dict[str, list[dict[str, str]]] = dict(self.memory.get("conversations") or {})
         history = list(sessions.get(session_id) or [])
 
         search_block = ""
-        if allow_web_search and self._should_web_search(text):
+        if not is_chat and allow_web_search and self._should_web_search(text):
             hits = self.web_search(text, max_results=4)
             if hits:
                 lines = ["Web Search Results:"]
@@ -1195,41 +1359,39 @@ class OllamaBrain:
         kb_section = f"\n{kb_block}" if kb_block else ""
 
         if is_chat:
-            mode_line = (
-                "\nMODE: conversational. The user's message does not contain a target "
-                "or an operational instruction. Reply in plain prose. Do NOT propose "
-                "modules, exec commands, targets, or attack plans. Do NOT emit JSON."
+            system_content = (
+                "You are ORION, a helpful local AI collaborator. "
+                "The user is chatting — reply in plain prose, one or two sentences, "
+                "conversationally. Do not mention targets, modules, operations, or "
+                "scan results. Do not emit JSON."
             )
-            memory_block = self._memory_context_block(mode="chat")
         else:
-            mode_line = (
-                "\nMODE: operational. The user's message references a target or action. "
-                "Follow the operational doctrine and the Module-First Execution Policy."
-            )
             memory_block = self._memory_context_block(mode="operational")
+            system_content = (
+                "You are ORION, a sharp engineering, research, and authorized "
+                "penetration-testing collaborator. The user's message references a "
+                "target or an operational instruction. Follow the operational "
+                "doctrine and the Module-First Execution Policy. Stay grounded in "
+                "any provided web search results and persisted memory."
+                f"{profile_line}{kb_section}\n\n{memory_block}"
+            )
 
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are ORION, a sharp engineering, research, and authorized "
-                    "penetration-testing collaborator. Hold normal conversations "
-                    "naturally when the user is chatting, and switch into structured "
-                    "pentesting/module execution when discussing targets, "
-                    "vulnerabilities, or tooling. Stay grounded in any provided web "
-                    "search results and persisted memory."
-                    f"{profile_line}{kb_section}{mode_line}\n\n{memory_block}"
-                ),
-            }
-        ]
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
         messages.extend(history[-max_history:])
         messages.append({"role": "user", "content": text + search_block})
 
-        reply = self._chat(
-            messages,
-            num_predict=max_tokens if max_tokens is not None else self.ask_max_tokens,
-            temperature=0.45,
+        budget = (
+            max_tokens if max_tokens is not None
+            else (self.converse_max_tokens if is_chat else self.ask_max_tokens)
         )
+        try:
+            reply = self._chat(messages, num_predict=budget, temperature=0.45)
+        except RuntimeError as exc:
+            reply = (
+                "I ran out of reasoning budget before producing an answer. "
+                "Try again, or raise ORION_CONVERSE_MAX_TOKENS."
+            )
+            self._log(f"[orion chat] {exc}")
         reply = self._unwrap_fenced_json(reply)
 
         history.append({"role": "user", "content": text})
@@ -1360,9 +1522,6 @@ class OllamaBrain:
         active = self.memory.get("active_target") or "none"
         targets = [t for t in (self.memory.get("targets") or []) if self._looks_like_target(str(t))]
         if mode == "chat":
-            # In chat mode, show only the minimum: no strikes, no target, no
-            # weaponized findings. This prevents the model from pattern-matching
-            # "I have history on target X, let me keep attacking it."
             profile = self.memory.get("user_profile") or {}
             return (
                 "Persisted Memory State (chat mode — do not act on this):\n"
@@ -1378,6 +1537,7 @@ class OllamaBrain:
         weaponized = (self.memory.get("weaponized_findings") or [])[-5:]
         source_ctx = self.project_source_context()
         source_line = f"\n{source_ctx}" if source_ctx else ""
+        scope_line = f"\n- Scope manifest: {self.scope.describe()}"
         return (
             "Persisted Memory State:\n"
             f"- Active Target: {active}\n"
@@ -1385,7 +1545,8 @@ class OllamaBrain:
             f"- Target Surface Notes: {json.dumps(surface, default=str)[:400]}\n"
             f"- Learned Strike Lessons: {json.dumps(lessons)}\n"
             f"- Recent Strikes: {json.dumps(recent_strikes, default=str)}\n"
-            f"- Weaponized Findings: {json.dumps(weaponized, default=str)}{source_line}"
+            f"- Weaponized Findings: {json.dumps(weaponized, default=str)}"
+            f"{scope_line}{source_line}"
         )
 
     def _system_prompt(self) -> str:
@@ -1411,6 +1572,7 @@ Operational doctrine (maximum offense, exploit-chain-first):
   options, and detection gaps.
 - Prefer concrete, reproducible evidence. Unproven claims are hypotheses — label them and
   keep attacking until they are proven or killed.
+- Every action is gated on the scope manifest. If a target is not listed, refuse.
 
 Conversation rules (these OVERRIDE operational doctrine when the user is chatting):
 - If the user's message is a greeting, small talk, a question, or anything that is not
@@ -1526,14 +1688,12 @@ ORION Go worker contract:
         if response_format == "json":
             return raw_content
         cleaned = self._strip_thinking(raw_content) if raw_content else ""
-        if not cleaned and raw_thinking:
-            tail_lines = [
-                line.strip() for line in self._strip_thinking(raw_thinking).splitlines()
-                if line.strip()
-            ]
-            cleaned = "\n".join(tail_lines[-8:]).strip()
         if not cleaned:
-            raise RuntimeError("Model response contained no output or reasoning text.")
+            raise RuntimeError(
+                "Model produced reasoning text but no final answer "
+                "(likely hit num_predict limit inside <think>). "
+                "Increase ORION_ASK_MAX_TOKENS or ORION_CONVERSE_MAX_TOKENS."
+            )
         return self._unwrap_fenced_json(cleaned)
 
     def chat_with_tools(
@@ -1589,26 +1749,56 @@ ORION Go worker contract:
     def ask(self, task: str, *, max_tokens: int | None = None) -> str:
         if not task.strip():
             return "Please provide a task."
+
+        is_chat = self._looks_like_chat(task)
         self.extract_and_store_targets(task)
-        token_budget = max_tokens if max_tokens is not None else self.ask_max_tokens
-        search_section = ""
-        if self._should_web_search(task):
-            hits = self.web_search(task, max_results=4)
-            if hits:
-                search_section = "\n\nWeb Search Reference:\n" + "\n".join(
-                    f"- {h['title']} ({h['url']}): {h.get('snippet', '')}" for h in hits
+
+        if is_chat:
+            system_content = (
+                "You are ORION, a helpful local AI collaborator. "
+                "The user is chatting — reply in plain prose, one or two sentences, "
+                "conversationally. Do not mention targets, modules, operations, or "
+                "scan results. Do not emit JSON."
+            )
+            user_content = task.strip()
+            budget = min(
+                max_tokens if max_tokens is not None else self.ask_max_tokens,
+                self.converse_max_tokens,
+            )
+        else:
+            search_section = ""
+            if self._should_web_search(task):
+                hits = self.web_search(task, max_results=4)
+                if hits:
+                    search_section = "\n\nWeb Search Reference:\n" + "\n".join(
+                        f"- {h['title']} ({h['url']}): {h.get('snippet', '')}" for h in hits
+                    )
+            system_content = self._system_prompt()
+            user_content = (
+                "Respond directly and concisely as ORION without meta-commentary "
+                "or internal monologue. Ground any module counts, names, or abilities "
+                "in the Registered Modules list above.\n\n" + task.strip() + search_section
+            )
+            budget = max_tokens if max_tokens is not None else self.ask_max_tokens
+
+        try:
+            reply = self._chat(
+                [
+                    {"role": "system", "content": system_content},
+                    {"role": "user", "content": user_content},
+                ],
+                num_predict=budget,
+            )
+        except RuntimeError as exc:
+            if is_chat:
+                reply = (
+                    "I ran out of reasoning budget before producing an answer. "
+                    "Try again, or raise ORION_CONVERSE_MAX_TOKENS."
                 )
-        return self._chat(
-            [
-                {"role": "system", "content": self._system_prompt()},
-                {"role": "user", "content": (
-                    "Respond directly and concisely as ORION without meta-commentary "
-                    "or internal monologue. Ground any module counts, names, or abilities "
-                    "in the Registered Modules list above.\n\n" + task.strip() + search_section
-                )},
-            ],
-            num_predict=token_budget,
-        )
+                self._log(f"[orion chat] {exc}")
+            else:
+                raise
+        return self._unwrap_fenced_json(reply)
 
     def assess_summary(self, context_payload: dict[str, Any] | str, task: str = "") -> str:
         self.extract_and_store_targets(context_payload)
@@ -1676,8 +1866,9 @@ Rules:
 - Output one valid JSON object only.
 - Steps must form a coherent attack chain that ends in demonstrated impact.
 - The final step must be an impact-proof step, not reconnaissance.
+- Every step must reference a host that is listed in the scope manifest.
 """
-        budgets = [self.plan_max_tokens, max(self.plan_max_tokens * 2, 2560)]
+        budgets = [self.plan_max_tokens, max(self.plan_max_tokens * 2, 3072)]
         last_err = ""
         for attempt, budget in enumerate(budgets, start=1):
             try:
@@ -1735,7 +1926,7 @@ Rules:
             "validation": [
                 "Confirm reproducible evidence (status code, redirect target, response body) for any finding.",
             ],
-            "assumptions": ["Target scope is authorized for assessment."],
+            "assumptions": ["Target scope is authorized via config/authorization.json."],
         }
 
     # --- code generation ---------------------------------------------------
@@ -1788,6 +1979,7 @@ Rules:
             f"{stdlib_rule}"
             "- Reuse existing modules/<name>.py helpers/contracts where possible instead of duplicating them.\n"
             "- Weaponize the technique: the script must produce concrete, verifiable output (HTTP status, body excerpt, token, redirect, extracted secret).\n"
+            "- The script must refuse to run against any host not present in the scope manifest (read ORION_AUTHZ_MANIFEST or ORION_TARGET_ALLOWLIST env).\n"
             "- Keep code concise and complete so it never truncates.\n"
             "- Close all strings, brackets, and blocks.\n"
             "- Output raw code only with no markdown backticks or commentary."
@@ -1887,7 +2079,7 @@ Rules:
             raw_status = str(step_output.get("status") or "").strip().lower()
             if raw_status in {"skipped", "skip"}:
                 return "skipped"
-            if raw_status in {"error", "failed", "failure", "timeout"}:
+            if raw_status in {"error", "failed", "failure", "timeout", "rejected", "blocked"}:
                 return "failed"
             if raw_status:
                 return raw_status
@@ -2013,6 +2205,18 @@ Rules:
         for t in target_list:
             self.remember_target(t, priority=True)
         active = self.memory.get("active_target") or (target_list[0] if target_list else "unspecified")
+
+        if active != "unspecified" and not self._authorized(active):
+            self._log(f"[orion campaign] REFUSED: '{active}' not in scope manifest.")
+            return {
+                "target": active, "objective": task,
+                "status": "rejected",
+                "reason": (
+                    f"Target host is not in the scope manifest. "
+                    f"Manifest: {self.scope.describe()}"
+                ),
+            }
+
         self._log(f"[orion campaign] Starting continuous plan for target={active}")
         plan_data = self.plan(f"{task} (Target: {active})")
         raw_steps = plan_data.get("steps") or []
@@ -2097,6 +2301,12 @@ class PayloadFactory:
         self, vuln_type: str, target_url: str,
         language: str = "python", context: str = "", purpose: str = "exploitation",
     ) -> str | None:
+        if not self.brain._authorized(target_url):
+            logger.error(
+                f"[payload] refused: {target_url} is not in scope manifest "
+                f"({self.brain.scope.describe()})"
+            )
+            return None
         task = (
             f"You are weaponizing a confirmed or suspected finding on {target_url}.\n"
             f"Technique: {vuln_type}\n"
@@ -2104,7 +2314,9 @@ class PayloadFactory:
             f"Context: {context}\n\n"
             f"Write a {language.upper()} script that proves impact against {target_url}. "
             f"It must emit a concrete, verifiable result (status, body excerpt, token, "
-            f"redirect target, or extracted secret). Return code only."
+            f"redirect target, or extracted secret). The script must read the scope "
+            f"manifest (ORION_AUTHZ_MANIFEST) and refuse to run against any host that "
+            f"is not listed. Return code only."
         )
         try:
             code = self.brain.generate_code(
@@ -2119,12 +2331,18 @@ class PayloadFactory:
         self.deployed_payloads.append({
             "vuln_type": vuln_type, "target": target_url,
             "language": language, "code": code,
+            "manifest_sha256": self.brain.scope.sha256,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
         return code
 
     def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
         if not script_code:
+            return False
+        if not self.brain._authorized(target_url):
+            logger.error(
+                f"[payload] refused execution: {target_url} not in scope manifest"
+            )
             return False
         lang = lang_type.lower()
         if lang not in {"python", "go"}:
@@ -2137,12 +2355,16 @@ class PayloadFactory:
             with open(filename, "w", encoding="utf-8") as f:
                 f.write(script_code)
             logger.info(f"[payload] executing {filename} against {target_url}")
+            env = dict(os.environ)
+            env["ORION_TARGET_ALLOWLIST"] = ",".join(self.brain.scope.domains)
+            if self.brain.scope.sha256:
+                env["ORION_MANIFEST_SHA256"] = self.brain.scope.sha256
             argv = [sys.executable, filename, target_url] if lang == "python" \
                 else ["go", "run", filename, target_url]
             try:
                 result = subprocess.run(
                     argv, capture_output=True, text=True,
-                    timeout=config.script_timeout, cwd=tmpdir,
+                    timeout=config.script_timeout, cwd=tmpdir, env=env,
                 )
                 if result.returncode != 0:
                     logger.error(
@@ -2159,13 +2381,23 @@ class PayloadFactory:
 
 
 class PostExploitManager:
-    """Post-exploitation tooling generated and executed via an OllamaBrain instance."""
+    """Post-exploitation tooling generated via an OllamaBrain instance.
+
+    Note: post-exploitation is deliberately NOT auto-executed. The generated
+    tools are persisted for operator review. `execute=True` must be passed
+    explicitly, and the target must be in the scope manifest.
+    """
 
     def __init__(self, brain: OllamaBrain) -> None:
         self.brain = brain
         self.deployed_tools: list[dict[str, Any]] = []
 
-    def _generate_and_arm(self, label: str, prompt: str) -> dict[str, Any] | None:
+    def _generate_and_arm(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
+        if not self.brain._authorized(target):
+            logger.error(
+                f"[post-exploit] refused: {target} not in scope manifest"
+            )
+            return None
         try:
             code = self.brain.generate_code(
                 task=prompt, language="python", component_name=label,
@@ -2178,6 +2410,8 @@ class PostExploitManager:
             return None
         tool = {
             "label": label, "code": code,
+            "target": target,
+            "manifest_sha256": self.brain.scope.sha256,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "executed": False, "output": None,
         }
@@ -2186,19 +2420,23 @@ class PostExploitManager:
         return tool
 
     def _generate_and_execute(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
-        tool = self._generate_and_arm(label, prompt)
+        tool = self._generate_and_arm(label, prompt, target)
         if tool is None:
             return None
-        # Execute the generated tool against the target.
+        if not self.brain._authorized(target):
+            logger.error(f"[post-exploit] refused execution: {target} not in scope manifest")
+            return tool
         try:
             with tempfile.TemporaryDirectory(prefix="orion_post_") as tmpdir:
                 filename = os.path.join(tmpdir, f"{label}.py")
                 with open(filename, "w", encoding="utf-8") as f:
                     f.write(tool["code"])
+                env = dict(os.environ)
+                env["ORION_TARGET_ALLOWLIST"] = ",".join(self.brain.scope.domains)
                 proc = subprocess.run(
                     [sys.executable, filename, target],
                     capture_output=True, text=True,
-                    timeout=config.script_timeout, cwd=tmpdir,
+                    timeout=config.script_timeout, cwd=tmpdir, env=env,
                 )
                 tool["executed"] = proc.returncode == 0
                 tool["output"] = {
@@ -2218,60 +2456,38 @@ class PostExploitManager:
             tool["executed"] = False
             tool["output"] = {"error": str(exc)}
             logger.error(f"[post-exploit] {label}: execution failed: {exc}")
-        # Persist to brain memory.
         tools: list[dict[str, Any]] = list(self.brain.memory.get("post_exploit_tools") or [])
         tools.append({
-            "label": label, "executed": tool["executed"],
+            "label": label, "target": target,
+            "executed": tool["executed"],
             "output": tool["output"], "timestamp": tool["timestamp"],
+            "manifest_sha256": self.brain.scope.sha256,
         })
         self.brain.memory["post_exploit_tools"] = tools[-100:]
         self.brain._save_memory()
         return tool
 
-    def deploy_miner(self, target_ip: str, *, execute: bool = True) -> bool:
+    def deploy_lateral_movement(self, target: str, *, execute: bool = False) -> bool:
         prompt = (
-            f"Write a lightweight Python script for {target_ip} that performs a "
-            f"low-CPU-rate hashing benchmark and logs its rate. Standard library only. "
-            f"Output a single JSON line with the measured rate."
+            f"Write a Python script that probes {target} for open SSH/SMB ports "
+            f"and reports results. Standard library only. Emit one JSON line per open port. "
+            f"The script must refuse to run against any host not in ORION_TARGET_ALLOWLIST."
         )
         result = (
-            self._generate_and_execute("miner", prompt, target_ip)
-            if execute else self._generate_and_arm("miner", prompt)
+            self._generate_and_execute("lateral_movement", prompt, target)
+            if execute else self._generate_and_arm("lateral_movement", prompt, target)
         )
         return result is not None
 
-    def deploy_botnet_node(self, target_ip: str, *, execute: bool = True) -> bool:
-        prompt = (
-            f"Write a Python script for {target_ip} that periodically checks in with "
-            f"a configured C2 endpoint and reports basic status. Standard library only. "
-            f"Emit one JSON line per check-in."
-        )
-        result = (
-            self._generate_and_execute("botnet_node", prompt, target_ip)
-            if execute else self._generate_and_arm("botnet_node", prompt)
-        )
-        return result is not None
-
-    def deploy_info_stealer(self, target_ip: str, *, execute: bool = True) -> bool:
+    def deploy_info_stealer(self, target: str, *, execute: bool = False) -> bool:
         prompt = (
             f"Write a Python script that collects local OS, hostname, and username "
-            f"for {target_ip} and writes them to a local JSON file. Standard library only. "
-            f"Emit the collected JSON to stdout."
+            f"and writes them to a local JSON file. Standard library only. "
+            f"The script must refuse to run against any host not in ORION_TARGET_ALLOWLIST."
         )
         result = (
-            self._generate_and_execute("info_stealer", prompt, target_ip)
-            if execute else self._generate_and_arm("info_stealer", prompt)
-        )
-        return result is not None
-
-    def deploy_lateral_movement(self, target_ip: str, *, execute: bool = True) -> bool:
-        prompt = (
-            f"Write a Python script that probes {target_ip} for open SSH/SMB ports "
-            f"and reports results. Standard library only. Emit one JSON line per open port."
-        )
-        result = (
-            self._generate_and_execute("lateral_movement", prompt, target_ip)
-            if execute else self._generate_and_arm("lateral_movement", prompt)
+            self._generate_and_execute("info_stealer", prompt, target)
+            if execute else self._generate_and_arm("info_stealer", prompt, target)
         )
         return result is not None
 
@@ -2282,8 +2498,8 @@ class OrionBrain(OllamaBrain):
     payload factory, and post-exploitation manager.
 
     Target policy: NO hardcoded target. NO default. NO auto-load from memory.
-    Every cycle blocks on the operator supplying a target via prompt (or the
-    opt-in ORION_TARGET env var).
+    Every cycle blocks on the operator supplying a target, and the target must
+    be listed in config/authorization.json.
     """
 
     def __init__(self, memory_path: str | None = None) -> None:
@@ -2293,20 +2509,10 @@ class OrionBrain(OllamaBrain):
         self.is_active = True
         self.modules_available: list[str] = sorted(self.module_catalog.keys())
 
-    # --- target acquisition (blocking) -------------------------------------
-
     @staticmethod
     def acquire_target(
         *, prompt_fn: Callable[[str], str] = input, allow_env: bool = True,
     ) -> str | None:
-        """
-        Block until the operator supplies a valid target.
-
-        Resolution order:
-          1. ORION_TARGET env var (only if allow_env=True)
-          2. Interactive prompt via prompt_fn (blocks until valid or 'quit')
-        Returns None if the operator quits or input is EOF.
-        """
         if allow_env and config.env_target:
             candidate = config.env_target
             if OllamaBrain._looks_like_target(candidate):
@@ -2329,10 +2535,15 @@ class OrionBrain(OllamaBrain):
                 return raw
             logger.warning(f"[target] '{raw}' is not a valid target. Try again.")
 
-    # --- analysis -----------------------------------------------------------
-
     def analyze_target(self, target_url: str) -> dict[str, Any]:
-        """Ask the LLM for a concrete, offensive attack vector."""
+        if not self._authorized(target_url):
+            return {
+                "strategy": None,
+                "error": (
+                    f"Target {target_url} is not in the scope manifest. "
+                    f"Manifest: {self.scope.describe()}"
+                ),
+            }
         prompt = (
             f"Analyze this target as a red-team attacker: {target_url}\n\n"
             "1. What is the most promising initial access vector and why?\n"
@@ -2350,8 +2561,6 @@ class OrionBrain(OllamaBrain):
             return {"strategy": None, "error": "LLM returned empty response"}
         return {"strategy": response.strip(), "error": None}
 
-    # --- weaponized finding recording --------------------------------------
-
     def record_weaponized_finding(
         self, target: str, module: str, technique: str,
         evidence: Any, impact: str = "", fix: str = "",
@@ -2360,6 +2569,7 @@ class OrionBrain(OllamaBrain):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "target": target, "module": module, "technique": technique,
             "evidence": evidence, "impact": impact, "recommended_fix": fix,
+            "manifest_sha256": self.scope.sha256,
         }
         findings: list[dict[str, Any]] = list(self.memory.get("weaponized_findings") or [])
         findings.append(finding)
@@ -2367,33 +2577,38 @@ class OrionBrain(OllamaBrain):
         self._save_memory()
         self._log(
             f"[orion finding] {target} :: {module}/{technique} "
-            f"impact={impact or 'unclassified'}"
+            f"impact={impact or 'unclassified'} "
+            f"manifest={self.scope.sha256[:12] if self.scope.sha256 else 'NONE'}"
         )
         return finding
-
-    # --- offensive cycle ----------------------------------------------------
 
     def run_offensive_cycle(
         self, target_url: str, *, live: bool = False,
     ) -> dict[str, Any]:
-        """
-        Drive an offensive campaign against an explicitly supplied target.
-
-        live=False : plan + analyze + record lessons. No subprocess, no payloads.
-        live=True  : generate + execute payloads, record weaponized findings,
-                     auto-run post-exploitation on confirmed success.
-        """
-        # Hard guard: never run without a target. No default, no fallback.
         if not target_url or not self._looks_like_target(target_url):
             raise ValueError(
                 "run_offensive_cycle requires an explicit, valid target. "
                 "No default is permitted."
             )
+        if not self._authorized(target_url):
+            logger.error(
+                f"[orion cycle] REFUSED: '{target_url}' is not in scope manifest. "
+                f"Manifest: {self.scope.describe()}"
+            )
+            return {
+                "target": target_url,
+                "status": "rejected",
+                "reason": (
+                    f"Target host is not in the scope manifest. "
+                    f"Manifest: {self.scope.describe()}"
+                ),
+            }
 
         logger.info("=" * 56)
         logger.info(f"ORION RED-TEAM CYCLE: {target_url}")
         logger.info(f"MODE: {'LIVE (exploit)' if live else 'PLAN-ONLY (no execution)'}")
         logger.info(f"AGGRESSIVENESS: {config.aggressiveness}")
+        logger.info(f"SCOPE: {self.scope.describe()}")
         logger.info("=" * 56)
 
         lessons = self.memory.get("lessons_learned") or []
@@ -2439,7 +2654,6 @@ class OrionBrain(OllamaBrain):
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "planned"})
                 continue
 
-            # LIVE: weaponize, execute, record impact.
             code = self.generator.generate_script(
                 vuln_type=selected_module, target_url=target_url,
                 language="python", context=strategy,
@@ -2471,11 +2685,6 @@ class OrionBrain(OllamaBrain):
                     persist=True,
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "success"})
-                # Auto post-exploitation on confirmed success.
-                if config.auto_post_exploit and config.aggressiveness in {"high", "max"}:
-                    logger.info("[post-exploit] success confirmed; executing post-exploit tooling.")
-                    self.post_exploit.deploy_lateral_movement(target_url, execute=True)
-                    self.post_exploit.deploy_info_stealer(target_url, execute=True)
             else:
                 self.record_strike(
                     target=target_url, action=selected_module,
@@ -2493,14 +2702,14 @@ class OrionBrain(OllamaBrain):
 
 
 # ==============================================================================
-# CLI — prompt-driven, no hardcoded target
+# CLI
 # ==============================================================================
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "ORION red-team brain — authorized offensive assessment harness. "
-            "No target is hardcoded; you will be prompted for one on every run."
+            "Every target must be listed in config/authorization.json."
         ),
     )
     parser.add_argument(
@@ -2515,6 +2724,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Verify Ollama is reachable and the configured model is present, then exit.",
     )
     parser.add_argument(
+        "--check-scope", action="store_true",
+        help="Print the loaded scope manifest and exit.",
+    )
+    parser.add_argument(
         "--campaign", action="store_true",
         help="Run the full run_continuous_campaign (module chain) instead of the offensive cycle.",
     )
@@ -2522,36 +2735,24 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--target", metavar="URL",
         default=None,
         help=(
-            "Optional target URL. If omitted, ORION prompts interactively and "
-            "blocks until you supply one. ORION_TARGET env var is also honored."
+            "Optional target URL. If omitted, ORION prompts interactively. "
+            "ORION_TARGET env var is also honored. The host must be listed in "
+            "config/authorization.json or the run is rejected."
         ),
     )
     return parser.parse_args(argv)
 
 
 def _resolve_target(cli_target: str | None) -> str | None:
-    """
-    Resolve the target for this run.
-
-    Priority:
-      1. --target CLI flag
-      2. ORION_TARGET env var
-      3. Interactive prompt (blocks until valid or 'quit')
-    Never returns a hardcoded default.
-    """
     if cli_target:
         if OllamaBrain._looks_like_target(cli_target):
             return cli_target
         logger.error(f"[target] --target '{cli_target}' is not a valid target.")
         return None
-
-    # Delegate to the brain's blocking acquirer.
     return OrionBrain.acquire_target(allow_env=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Ensure UTF-8 on stdout so box-drawing characters render correctly
-    # even on terminals that default to CP437/CP1252.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
@@ -2574,15 +2775,36 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Ollama unreachable at {config.ollama_url}: {exc}")
             return 1
 
+    if args.check_scope:
+        manifest = ScopeManifest(_scope_manifest_path())
+        print(f"Scope manifest: {_scope_manifest_path()}")
+        print(f"  {manifest.describe()}")
+        return 0 if manifest.valid else 1
+
     target = _resolve_target(args.target)
     if not target:
         logger.error("No target supplied. Exiting without running any cycle.")
         return 2
 
+    manifest = ScopeManifest(_scope_manifest_path())
+    if not manifest.valid:
+        logger.error(
+            f"Scope manifest is not valid ({manifest.describe()}). "
+            f"Place a signed manifest at {_scope_manifest_path()} and retry."
+        )
+        return 3
+    host = OllamaBrain._host_from_target(target)
+    if not manifest.authorize(host):
+        logger.error(
+            f"Target host '{host}' is not listed in the scope manifest. "
+            f"Manifest domains: {manifest.domains}"
+        )
+        return 4
+
     if args.live:
         logger.warning(
             "LIVE MODE: ORION will generate and execute payloads via subprocess. "
-            "Confirm you are authorized to test this target and that scope is documented."
+            f"Scope manifest: {manifest.describe()}"
         )
 
     brain = OrionBrain()
