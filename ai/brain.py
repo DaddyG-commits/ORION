@@ -361,6 +361,17 @@ class OllamaBrain:
         "2025", "2026", "news",
     )
 
+    _CHAT_MODE_HINTS = (
+        "hello", "hi", "hey", "good morning", "good afternoon", "good evening",
+        "thanks", "thank you", "how are you", "what can you do", "who are you",
+        "help", "what is", "explain", "tell me about",
+    )
+
+    _OPERATIONAL_KEYWORDS = (
+        "http://", "https://", "exec ", "scan", "assess", "attack", "enumerate",
+        "exploit", "module", "campaign", "target", "fuzz", "probe",
+    )
+
     # --- helpers ------------------------------------------------------------
 
     @staticmethod
@@ -411,6 +422,39 @@ class OllamaBrain:
         if host.endswith((".py", ".go", ".json", ".toml", ".yaml", ".yml", ".md", ".txt", ".log")):
             return False
         return bool(cls._HOST_RE.match(host))
+
+    @classmethod
+    def _looks_like_chat(cls, text: str) -> bool:
+        """True when the user's message is small talk / a question, not an operation."""
+        lower = (text or "").strip().lower()
+        if not lower:
+            return True
+        if any(kw in lower for kw in cls._OPERATIONAL_KEYWORDS):
+            return False
+        if cls._TARGET_RE.search(lower):
+            return False
+        if len(lower.split()) <= 3:
+            return True
+        return any(lower.startswith(h) or lower == h for h in cls._CHAT_MODE_HINTS)
+
+    @staticmethod
+    def _unwrap_fenced_json(text: str) -> str:
+        """If the whole reply is one fenced JSON block, unwrap it. Prevents
+        ```json ... ``` from leaking into the CLI box renderer."""
+        cleaned = (text or "").strip()
+        m = re.match(
+            r"^```(?:json)?\s*\n(.*?)\n```\s*$",
+            cleaned,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if not m:
+            return cleaned
+        inner = m.group(1).strip()
+        try:
+            json.loads(inner)
+        except (json.JSONDecodeError, ValueError):
+            return cleaned
+        return inner
 
     # --- init ---------------------------------------------------------------
 
@@ -1126,10 +1170,15 @@ class OllamaBrain:
         text = (message or "").strip()
         if not text:
             return "Please provide a message."
+
+        is_chat = self._looks_like_chat(text)
+
         # Conversational text should NOT hijack active_target.
         self.extract_and_store_targets(text, allow_active_override=False)
+
         sessions: dict[str, list[dict[str, str]]] = dict(self.memory.get("conversations") or {})
         history = list(sessions.get(session_id) or [])
+
         search_block = ""
         if allow_web_search and self._should_web_search(text):
             hits = self.web_search(text, max_results=4)
@@ -1139,34 +1188,57 @@ class OllamaBrain:
                     snip = f" — {h['snippet']}" if h.get("snippet") else ""
                     lines.append(f"- {h['title']} ({h['url']}){snip}")
                 search_block = "\n" + "\n".join(lines)
+
         profile = self.memory.get("user_profile") or {}
         profile_line = f"\nUser Profile: {json.dumps(profile, default=str)}" if profile else ""
         kb_block = self._knowledge_context(text)
         kb_section = f"\n{kb_block}" if kb_block else ""
+
+        if is_chat:
+            mode_line = (
+                "\nMODE: conversational. The user's message does not contain a target "
+                "or an operational instruction. Reply in plain prose. Do NOT propose "
+                "modules, exec commands, targets, or attack plans. Do NOT emit JSON."
+            )
+            memory_block = self._memory_context_block(mode="chat")
+        else:
+            mode_line = (
+                "\nMODE: operational. The user's message references a target or action. "
+                "Follow the operational doctrine and the Module-First Execution Policy."
+            )
+            memory_block = self._memory_context_block(mode="operational")
+
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
                 "content": (
-                    "You are ORION, a sharp engineering, research, and authorized penetration-testing collaborator. "
-                    "Hold normal conversations naturally when the user is chatting, and switch into structured "
-                    "pentesting/module execution when discussing targets, vulnerabilities, or tooling. "
-                    "Stay grounded in any provided web search results and persisted memory."
-                    f"{profile_line}{kb_section}\n\n{self._memory_context_block()}"
+                    "You are ORION, a sharp engineering, research, and authorized "
+                    "penetration-testing collaborator. Hold normal conversations "
+                    "naturally when the user is chatting, and switch into structured "
+                    "pentesting/module execution when discussing targets, "
+                    "vulnerabilities, or tooling. Stay grounded in any provided web "
+                    "search results and persisted memory."
+                    f"{profile_line}{kb_section}{mode_line}\n\n{memory_block}"
                 ),
             }
         ]
         messages.extend(history[-max_history:])
         messages.append({"role": "user", "content": text + search_block})
+
         reply = self._chat(
             messages,
             num_predict=max_tokens if max_tokens is not None else self.ask_max_tokens,
             temperature=0.45,
         )
+        reply = self._unwrap_fenced_json(reply)
+
         history.append({"role": "user", "content": text})
         history.append({"role": "assistant", "content": reply})
         sessions[session_id] = history[-max_history * 2 :]
         self.memory["conversations"] = sessions
-        self.learn_from_conversation(text, reply)
+
+        if not is_chat:
+            self.learn_from_conversation(text, reply)
         self._save_memory()
         return reply
 
@@ -1284,9 +1356,19 @@ class OllamaBrain:
 
     # --- prompts ------------------------------------------------------------
 
-    def _memory_context_block(self) -> str:
+    def _memory_context_block(self, *, mode: str = "operational") -> str:
         active = self.memory.get("active_target") or "none"
         targets = [t for t in (self.memory.get("targets") or []) if self._looks_like_target(str(t))]
+        if mode == "chat":
+            # In chat mode, show only the minimum: no strikes, no target, no
+            # weaponized findings. This prevents the model from pattern-matching
+            # "I have history on target X, let me keep attacking it."
+            profile = self.memory.get("user_profile") or {}
+            return (
+                "Persisted Memory State (chat mode — do not act on this):\n"
+                f"- Stored target count: {len(targets)}\n"
+                f"- User profile keys: {list(profile.keys())}"
+            )
         lessons = [
             item for item in (self.memory.get("lessons_learned") or [])
             if self._sanitize_lesson(str(item))
@@ -1330,7 +1412,21 @@ Operational doctrine (maximum offense, exploit-chain-first):
 - Prefer concrete, reproducible evidence. Unproven claims are hypotheses — label them and
   keep attacking until they are proven or killed.
 
-Module-First Execution Policy:
+Conversation rules (these OVERRIDE operational doctrine when the user is chatting):
+- If the user's message is a greeting, small talk, a question, or anything that is not
+  an explicit operational instruction, reply conversationally in prose. Do NOT propose
+  targets, modules, exec commands, or attack plans. Do NOT emit JSON.
+- A previously stored active_target is context only. Never treat it as the subject of
+  the current turn unless the user's current message references it or explicitly asks
+  for a target-scoped action.
+- Never emit a list of "next_actions", "exec <module>", or a status JSON object unless
+  the user has asked for an assessment, plan, or status against a named target in the
+  current message.
+- If you are unsure whether the user wants chat or operations, ask. One short question.
+- Plain prose unless the user asked for a structured artifact. No markdown fences on
+  prose answers.
+
+Module-First Execution Policy (applies only when the user has asked for an operation):
 1. Check Registered Modules first before planning or building any custom Python/Go component.
 2. Always match tasks to existing modules by exact name and explain how to invoke them (`exec <module>` or `run(input_data)`).
 3. Only build custom components when no existing module (or combination of existing modules) covers the task, and name the exact capability gap.
@@ -1338,7 +1434,7 @@ Module-First Execution Policy:
 
 {self.format_module_inventory()}
 
-{self._memory_context_block()}
+{self._memory_context_block(mode="operational")}
 
 ORION Python worker contract:
     def run(input_data: dict) -> dict:
@@ -1438,7 +1534,7 @@ ORION Go worker contract:
             cleaned = "\n".join(tail_lines[-8:]).strip()
         if not cleaned:
             raise RuntimeError("Model response contained no output or reasoning text.")
-        return cleaned
+        return self._unwrap_fenced_json(cleaned)
 
     def chat_with_tools(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
@@ -2454,6 +2550,14 @@ def _resolve_target(cli_target: str | None) -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure UTF-8 on stdout so box-drawing characters render correctly
+    # even on terminals that default to CP437/CP1252.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except (AttributeError, OSError):
+        pass
+
     args = _parse_args(argv if argv is not None else sys.argv[1:])
 
     if args.check_model:
