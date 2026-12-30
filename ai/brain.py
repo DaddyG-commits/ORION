@@ -2288,9 +2288,9 @@ class PayloadFactory:
         })
         return code
 
-       def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
-        if not script_code:
-            return False
+               def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
+            if not script_code:
+                return False
 
         lang = lang_type.lower()
         if lang not in {"python", "go"}:
