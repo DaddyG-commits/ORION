@@ -1071,7 +1071,7 @@ class OllamaBrain:
             "ORION CAPABILITY MODEL — you are the STRATEGIST",
             "═══════════════════════════════════════════════════════════════════",
             "",
-            "You do NOT exploit targets yourself. You DECIDE which module or builder",
+            "You exploit targets yourself. You DECIDE which module or builder",
             "to use next, based on the results you have been given. The modules",
             "execute; you choose. Your output is a single JSON decision.",
             "",
