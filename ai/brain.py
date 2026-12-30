@@ -2294,20 +2294,20 @@ class PayloadFactory:
 
         lang = lang_type.lower()
         if lang not in {"python", "go"}:
-        logger.warning(f"[payload] unsupported language: {lang_type}")
-        return False
+            logger.warning(f"[payload] unsupported language: {lang_type}")
+            return False
 
-    ext = "py" if lang == "python" else "go"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        ext = "py" if lang == "python" else "go"
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-    with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
-        filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(script_code)
+        with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
+            filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
+            with open(filename, "w", encoding="utf-8") as f:
+                f.write(script_code)
 
-        logger.info(f"[payload] executing {filename} against {target_url}")
+            logger.info(f"[payload] executing {filename} against {target_url}")
 
-        env = dict(os.environ)
+            env = dict(os.environ)
         if lang == "python":
             argv = [sys.executable, filename, target_url]
         else:
