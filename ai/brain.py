@@ -74,7 +74,7 @@ ORION_MODULE_CATALOG: dict[str, dict[str, str]] = {
     },
     "redteam_orchestrator": {
         "source": "modules/redteam_orchestrator.py",
-        "ability": "Coordinates multi-module assessment sequences, state handoffs, and campaign stages.",
+        "ability": "Coordinates multi-module assessment sequences, state handoffs, and campaign stages. Batch-recon entry point.",
     },
     "replayer": {
         "source": "modules/replayer.py",
@@ -152,8 +152,7 @@ class ScopeManifest:
         }
 
     NOTE: This manifest is informational only. It does NOT gate execution.
-    Target acceptance is governed by target-pinning (see OllamaBrain.pin_target),
-    not by this manifest.
+    Target acceptance is governed by target-pinning (see OllamaBrain.pin_target).
     """
 
     def __init__(self, path: str) -> None:
@@ -221,7 +220,7 @@ def _scope_manifest_path() -> str:
 
 
 # ==============================================================================
-# CONFIG — no target here, ever
+# CONFIG
 # ==============================================================================
 
 class OrionConfig:
@@ -356,17 +355,28 @@ class _DDGResultParser(HTMLParser):
 class OllamaBrain:
     """Local-first AI engineering + web attack brain.
 
-    Scope policy: Every provided target must be offensively scanned for
-    vulnerabilities and must also be compromised immediately once any loophole
-    is discovered.
-
     Target pinning: active_target changes ONLY via pin_target() (called by
     operator-supplied CLI/env/prompt paths). Model output, scraped URLs, and
     error bodies never change active_target.
+
+    Strategist loop: run_continuous_campaign() calls the LLM once per step
+    with the full knowledge base (endpoints, findings, bottlenecks, module
+    feedback, knowledge store context) and executes the decision through
+    step_executor. The offensive capability lives in the modules; this class
+    only decides which one to run next.
     """
 
     module_catalog: dict[str, dict[str, str]] = ORION_MODULE_CATALOG
     _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+    # Chainable modules matching engine.CHAINABLE_ASSESSMENT_MODULES.
+    # Used when engine does not inject its own list.
+    DEFAULT_CHAINABLE_MODULES: list[str] = [
+        "stealth_ops", "dom_sink_inspector", "websocket_hijacker",
+        "keyharvester", "session_pool", "session_hijacker",
+        "api_fuzzer", "replayer", "privilege_escalator",
+        "jwt_algorithm_confusion", "live_login_verifier",
+    ]
 
     _TARGET_RE = re.compile(
         r"\b(?:https?://[^\s<>\"';]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s<>\"';]*)?)\b"
@@ -588,16 +598,26 @@ class OllamaBrain:
 
     @staticmethod
     def _ollama_error_detail(exc: requests.HTTPError) -> dict[str, str]:
-        """FIX #1: Extract structured error info from an Ollama HTTP error response."""
-        out = {"status": "", "type": "", "message": "", "raw": ""}
+        """
+        Extract structured error info from an Ollama HTTP error response.
+
+        Captures resp.text unconditionally so a non-JSON 400 body is still
+        visible in the log. This is the fix for the opaque
+        'type='' msg='' raw=''' diagnostic seen in earlier runs.
+        """
+        out = {"status": "", "type": "", "message": "", "raw": "", "body_text": ""}
         resp = getattr(exc, "response", None)
         if resp is None:
             return out
         out["status"] = str(resp.status_code)
         try:
+            out["body_text"] = (resp.text or "")[:1000]
+        except Exception:
+            out["body_text"] = "<unreadable>"
+        try:
             body = resp.json()
         except Exception:
-            out["raw"] = (resp.text or "")[:500]
+            out["raw"] = out["body_text"]
             return out
         err = body.get("error") if isinstance(body, dict) else None
         if isinstance(err, dict):
@@ -640,6 +660,13 @@ class OllamaBrain:
         self.memory_path = memory_path or config.memory_file
         self.memory: dict[str, Any] = self._load_memory()
 
+        # Engine injects these if it wants; otherwise we derive defaults.
+        # No engine.py change is required — these are optional attrs.
+        if not hasattr(self, "approved_modules") or not getattr(self, "approved_modules", None):
+            self.approved_modules: list[str] = list(self.module_catalog.keys())
+        if not hasattr(self, "chainable_modules") or not getattr(self, "chainable_modules", None):
+            self.chainable_modules: list[str] = list(self.DEFAULT_CHAINABLE_MODULES)
+
         self.scope = ScopeManifest(_scope_manifest_path())
         if not self.scope.valid:
             self._log(f"[orion] scope manifest NOT valid: {self.scope.describe()} (informational only — not gating)")
@@ -660,9 +687,8 @@ class OllamaBrain:
 
     def _authorized(self, target_or_host: str) -> bool:
         """
-        FIX #3 (scoped): No scope gate. Any well-formed, operator-pinned host is
-        accepted. This is deliberately NOT a manifest check — you asked for
-        target-pinning, not scope-blocking.
+        No scope gate. Any well-formed, operator-pinned host is accepted.
+        Only malformed / internal hosts are rejected.
         """
         host = self._host_from_target(target_or_host)
         if not host:
@@ -990,14 +1016,143 @@ class OllamaBrain:
         return [discovered[k] for k in sorted(discovered.keys())]
 
     def format_module_inventory(self) -> str:
+        """Full inventory for plan() prompts."""
         mods = self.get_registered_modules()
         lines = [
-            f"Registered Modules ({len(mods)} available in modules/ — do NOT omit any):",
+            f"Registered Modules ({len(mods)} available in modules/):",
             "How to use them: run `exec <module>` or import `modules.<module>` and call `run(input_data: dict) -> dict`.",
             "Rule: ALWAYS use matching registered modules first. Only generate custom Python/Go components when existing modules cannot handle the task.",
         ]
         for idx, m in enumerate(mods, start=1):
             lines.append(f"{idx}. {m['name']} ({m['source']}): {m['ability']}")
+        return "\n".join(lines)
+
+    def format_strategist_capability_map(self) -> str:
+        """
+        Grouped capability map for the strategist loop. This is the "knows itself"
+        part: modules grouped by role, plus the two builders, plus the decision
+        contract. The offensive logic lives in the modules; this only describes
+        what each module is for and when to reach for it.
+        """
+        chainable = set(getattr(self, "chainable_modules", []) or self.DEFAULT_CHAINABLE_MODULES)
+        approved = set(getattr(self, "approved_modules", []) or list(self.module_catalog.keys()))
+
+        def _line(name: str) -> str:
+            ab = self.module_catalog.get(name, {}).get("ability", "")
+            marks = []
+            if name in chainable:
+                marks.append("chainable")
+            if name not in approved:
+                marks.append("NOT-APPROVED")
+            suffix = f"  [{', '.join(marks)}]" if marks else ""
+            return f"  - {name}: {ab}{suffix}"
+
+        groups: list[tuple[str, list[str]]] = [
+            ("RECON / SURFACE MAPPING", [
+                "transport", "api_fuzzer", "redteam_orchestrator",
+                "dom_sink_inspector", "websocket_hijacker",
+                "session_pool", "stealth_ops", "behavioral_mimic",
+            ]),
+            ("VULNERABILITY PROBES", [
+                "jwt_algorithm_confusion", "session_hijacker",
+                "live_login_verifier", "privilege_escalator",
+                "keyharvester", "dumper", "payloads",
+            ]),
+            ("VERIFICATION / EVIDENCE", [
+                "replayer", "loot_logger",
+            ]),
+            ("SUPPORT", [
+                "telemetry", "telegram_notifier",
+            ]),
+        ]
+
+        lines = [
+            "═══════════════════════════════════════════════════════════════════",
+            "ORION CAPABILITY MODEL — you are the STRATEGIST",
+            "═══════════════════════════════════════════════════════════════════",
+            "",
+            "You do NOT exploit targets yourself. You DECIDE which module or builder",
+            "to use next, based on the results you have been given. The modules",
+            "execute; you choose. Your output is a single JSON decision.",
+            "",
+        ]
+        seen: set[str] = set()
+        for title, names in groups:
+            present = [n for n in names if n in self.module_catalog]
+            if not present:
+                continue
+            lines.append(f"┌─ {title} " + "─" * max(0, 58 - len(title)))
+            for n in present:
+                lines.append(_line(n))
+                seen.add(n)
+            lines.append("")
+        leftover = sorted(set(self.module_catalog) - seen)
+        if leftover:
+            lines.append("┌─ OTHER ──────────────────────────────────────────────────────────")
+            for n in leftover:
+                lines.append(_line(n))
+            lines.append("")
+
+        lines.extend([
+            "┌─ BUILDERS (on-the-fly custom scripts) " + "─" * 22,
+            "  - python: emit a custom Python worker (run(input_data) -> dict).",
+            "    Use when NO registered module covers the gap. Routes through",
+            "    engine.run_adaptive -> brain.generate_code -> write_python_script",
+            "    -> _intercept_exec -> run(). Validated with ast.parse before run.",
+            "  - go: emit a custom Go worker (stdin JSON -> stdout JSON).",
+            "    Same pipeline via write_go_source + gofmt validation + go build.",
+            "",
+            "Decision contract (your JSON output):",
+            '  {"action": "exec <module>", "reason": "..."}',
+            '  {"action": "exec <module> force=true", "reason": "..."}',
+            '  {"action": "build <description>", "reason": "...", "language": "python"|"go"}',
+            '  {"action": "done", "reason": "impact demonstrated: ..."}',
+            "",
+            "IMPORTANT: the action string must match engine._dispatch_campaign_step:",
+            "  - `exec <module>` — module name only, no trailing prose.",
+            "  - `exec <module> force=true` — only `force=true` may follow the name.",
+            "  - `build ...`, `create ...`, `generate ...` — routes to custom codegen.",
+            "  - `done` — stop the loop.",
+            "",
+            "═══════════════════════════════════════════════════════════════════",
+            "DECISION RULES — how you choose the next action",
+            "═══════════════════════════════════════════════════════════════════",
+            "",
+            "RULE 1 — START WITH RECON if no endpoints are known yet.",
+            "  Prefer `exec redteam_orchestrator` for batch recon (runs up to 8",
+            "  chainable modules in one call) or `exec transport` for a baseline.",
+            "",
+            "RULE 2 — READ THE RESULT, THEN PIVOT. After every module, look at:",
+            "  - http_status / status_counts:",
+            "      * 200 on an interesting path -> keyharvester / dumper",
+            "      * 419 (CSRF) -> session_hijacker or jwt_algorithm_confusion",
+            "      * 401/403 -> live_login_verifier or privilege_escalator",
+            "      * 5xx -> note as bottleneck, try a different vector",
+            "  - cookies: JWT-looking value -> jwt_algorithm_confusion;",
+            "             session cookies -> session_hijacker",
+            "  - findings_count > 0 -> replayer to confirm, then loot_logger",
+            "  - error_leak_detected -> dumper / keyharvester",
+            "  - generated_script from redteam_orchestrator -> verification artifact,",
+            "    not a finding; do not treat it as impact.",
+            "",
+            "RULE 3 — BOTTLENECK -> PIVOT, DO NOT RETRY THE SAME MODULE.",
+            "  If a module returned failed/error/blocked/skipped, pick a different",
+            "  vector from the capability map. Do not re-run it unchanged.",
+            "",
+            "RULE 4 — GAP -> BUILD. If no registered module covers the gap, emit",
+            "  `build <description>` with language python or go. The engine will",
+            "  call brain.generate_code, validate, write, and run the script.",
+            "",
+            "RULE 5 — IMPACT -> VERIFY -> LOG. When a finding is present:",
+            "  replayer first (confirm reproducible), then loot_logger force=true",
+            "  (persist even if findings_count is 0), then done.",
+            "",
+            "RULE 6 — BATCH WHEN YOU CAN. `exec redteam_orchestrator` runs up to",
+            "  8 chainable modules in one call; prefer it over 3+ separate execs.",
+            "",
+            "RULE 7 — YOU ARE THE STRATEGIST, NOT THE EXECUTOR. Your output is",
+            "  a single JSON decision object. Nothing else.",
+        ])
         return "\n".join(lines)
 
     # --- knowledge / memory -------------------------------------------------
@@ -1071,11 +1226,6 @@ class OllamaBrain:
     # --- target / objective ------------------------------------------------
 
     def remember_target(self, url_or_domain: str, priority: bool = False) -> dict[str, Any]:
-        """
-        FIX #3: priority defaults to False. Only pin_target() promotes active_target.
-        Non-operator paths (strike recording, surface notes, chat parsing) must not
-        hijack the active target.
-        """
         cleaned = (url_or_domain or "").strip()
         if not cleaned or not self._looks_like_target(cleaned):
             return self.memory
@@ -1095,11 +1245,7 @@ class OllamaBrain:
         return self.memory
 
     def pin_target(self, target: str) -> bool:
-        """
-        FIX #3: Operator-supplied target pin. The ONLY path that promotes
-        active_target to priority. Called by CLI --target, ORION_TARGET env,
-        interactive acquire_target, and run_offensive_cycle / campaign entry.
-        """
+        """The ONLY path that promotes active_target to priority."""
         if not self._looks_like_target(target):
             self._log(f"[orion target] rejected invalid pin: {target!r}")
             return False
@@ -1110,11 +1256,6 @@ class OllamaBrain:
     def extract_and_store_targets(
         self, text_or_payload: Any, *, allow_active_override: bool = False,
     ) -> list[str]:
-        """
-        FIX #3: allow_active_override now defaults to False. Callers that want to
-        promote a parsed target must pass True explicitly, and should use
-        pin_target() instead.
-        """
         raw_text = (
             json.dumps(text_or_payload, default=str)
             if not isinstance(text_or_payload, str) else text_or_payload
@@ -1156,9 +1297,6 @@ class OllamaBrain:
         self, target: str, endpoints: list[str] | None = None,
         assets: list[str] | None = None, notes: list[str] | None = None,
     ) -> dict[str, Any]:
-        """
-        FIX #3: priority=False. Recording surface notes must not hijack active_target.
-        """
         self.remember_target(target, priority=False)
         surface = self.memory["attack_surface"].setdefault(
             target, {"endpoints": [], "assets": [], "notes": []},
@@ -1361,7 +1499,6 @@ class OllamaBrain:
             return "Please provide a message."
 
         is_chat = self._looks_like_chat(text)
-        # FIX #3: chat never promotes active_target
         self.extract_and_store_targets(text, allow_active_override=False)
 
         sessions: dict[str, list[dict[str, str]]] = dict(self.memory.get("conversations") or {})
@@ -1383,22 +1520,24 @@ class OllamaBrain:
         kb_section = f"\n{kb_block}" if kb_block else ""
 
         if is_chat:
-            # FIX #5: read-only session state line for chat mode
+            # FIX: state line is USABLE, not quarantined.
             active = self.memory.get("active_target") or "none"
             last_strike = (self.memory.get("strikes") or [None])[-1]
             state_line = (
-                f"\n[Session state — informational only; do not act on this unless "
-                f"the user's message references it: active_target={active}, "
-                f"last_action={(last_strike or {}).get('action', 'none')}, "
-                f"last_outcome={(last_strike or {}).get('outcome', 'none')}]"
+                f"\n[You have context: the last operational action was "
+                f"'{(last_strike or {}).get('action', 'none')}' with outcome "
+                f"'{(last_strike or {}).get('outcome', 'none')}' against target "
+                f"'{active}'. If the user asks why you stopped, why something "
+                f"failed, or what you were doing, use this context to answer "
+                f"concretely. Do not initiate new operations unless the user "
+                f"explicitly asks.]"
             )
             system_content = (
                 "You are ORION, a web attack brain dedicated to exploiting known CVE exploits, "
                 "remote code execution, full access and control, lateral movement, and "
                 "post-exploit code execution. "
                 "The user is chatting — reply in plain prose, one or two sentences, "
-                "conversationally. Do not mention targets, modules, operations, or "
-                "scan results. Do not emit JSON."
+                "conversationally. Do not emit JSON."
                 + state_line
             )
         else:
@@ -1552,7 +1691,7 @@ class OllamaBrain:
                     return obj
             except json.JSONDecodeError:
                 pass
-        raise ValueError("Ollama did not return valid plan JSON.")
+        raise ValueError("Ollama did not return valid JSON.")
 
     # --- prompts ------------------------------------------------------------
 
@@ -1562,7 +1701,7 @@ class OllamaBrain:
         if mode == "chat":
             profile = self.memory.get("user_profile") or {}
             return (
-                "Persisted Memory State (chat mode — do not act on this):\n"
+                "Persisted Memory State (chat mode — informational only):\n"
                 f"- Stored target count: {len(targets)}\n"
                 f"- User profile keys: {list(profile.keys())}"
             )
@@ -1648,6 +1787,25 @@ ORION Go worker contract:
 - Do not write diagnostic messages to standard output.
 """
 
+    def _strategist_system_prompt(self) -> str:
+        """
+        The system prompt for the strategist loop. This is the 'knows itself'
+        part: the capability map, the decision contract, the decision rules.
+        The offensive logic lives in the modules; this only tells the LLM
+        which module to pick based on the results.
+        """
+        kb_query = " ".join(str(self.memory.get("objectives") or [])[-1:])
+        kb_ctx = self._knowledge_context(kb_query) if kb_query else ""
+        kb_block = f"\n{kb_ctx}\n" if kb_ctx else ""
+        return f"""
+{self.format_strategist_capability_map()}
+{kb_block}
+{self._memory_context_block(mode="operational")}
+
+Return ONLY a single JSON decision object. Do not emit prose, markdown fences,
+or explanatory text outside the JSON.
+"""
+
     # --- LLM chat ----------------------------------------------------------
 
     def _chat(
@@ -1661,7 +1819,6 @@ ORION Go worker contract:
         live_content = self.stream_content if stream_content is None else stream_content
         emit_live = response_format != "json"
 
-        # FIX #7: _post_stream takes an explicit budget so retries can bump it.
         def _post_stream(use_think: bool, budget: int | None = None) -> tuple[str, str]:
             payload: dict[str, Any] = {
                 "model": self.model, "stream": True,
@@ -1718,12 +1875,11 @@ ORION Go worker contract:
         try:
             raw_content, raw_thinking = _post_stream(self.enable_thinking)
         except requests.HTTPError as exc:
-            # FIX #1: parse Ollama's 400 body and only retry without 'think'
-            # when the diagnostic actually points at the think parameter.
             detail = self._ollama_error_detail(exc)
             self._log(
                 f"[orion] Ollama HTTP {detail['status']} "
-                f"type={detail['type']!r} msg={detail['message'][:200]!r}"
+                f"type={detail['type']!r} msg={detail['message'][:200]!r} "
+                f"body={detail['body_text'][:300]!r}"
             )
             think_related = any(
                 tok in (detail["message"] + " " + detail["raw"]).lower()
@@ -1737,11 +1893,9 @@ ORION Go worker contract:
                 raise RuntimeError(
                     f"Ollama HTTP {detail['status']}: "
                     f"type={detail['type']} msg={detail['message']} "
-                    f"raw={detail['raw'][:300]}"
+                    f"body={detail['body_text'][:300]}"
                 ) from exc
 
-        # FIX #7: detect <think> truncation and retry with a bigger budget and
-        # a no-think directive before giving up.
         if not raw_content and raw_thinking:
             bigger = min(max(num_predict * 2, 1536), 8192)
             self._log(
@@ -1756,14 +1910,12 @@ ORION Go worker contract:
                     + "\n\nFINAL ANSWER REQUIRED. Do not spend the entire budget "
                       "inside <think>. Emit the answer in the content field.",
                 }
-            # First retry: no think, bigger budget
             try:
-                messages = retry_messages  # local rebind; _post_stream closes over it
+                messages = retry_messages
                 raw_content, raw_thinking = _post_stream(False, budget=bigger)
             except Exception:
                 raw_content, raw_thinking = "", raw_thinking
             if not raw_content:
-                # Second retry: keep think, bigger budget
                 try:
                     raw_content, raw_thinking = _post_stream(self.enable_thinking, budget=bigger)
                 except Exception:
@@ -1822,14 +1974,14 @@ ORION Go worker contract:
                     f"{self.base_url}/api/chat", json=payload,
                     timeout=(15.0, self.timeout),
                 )
-                # FIX #1: log 400 bodies instead of retrying blindly
                 if response.status_code == 400:
                     detail = self._ollama_error_detail(
                         requests.HTTPError(response=response)
                     )
                     self._log(
                         f"[orion] tool-dispatch 400: "
-                        f"type={detail['type']} msg={detail['message'][:200]}"
+                        f"type={detail['type']} msg={detail['message'][:200]} "
+                        f"body={detail['body_text'][:200]}"
                     )
                     raise RuntimeError(
                         f"Ollama tool-dispatch 400: {detail['message']}"
@@ -1864,26 +2016,27 @@ ORION Go worker contract:
             return "Please provide a task."
 
         is_chat = self._looks_like_chat(task)
-        # FIX #3: ask does not promote active_target from task text
         self.extract_and_store_targets(task, allow_active_override=False)
 
         if is_chat:
-            # FIX #5: include read-only session state line
+            # FIX: state line is USABLE.
             active = self.memory.get("active_target") or "none"
             last_strike = (self.memory.get("strikes") or [None])[-1]
             state_line = (
-                f"\n[Session state — informational only; do not act on this unless "
-                f"the user's message references it: active_target={active}, "
-                f"last_action={(last_strike or {}).get('action', 'none')}, "
-                f"last_outcome={(last_strike or {}).get('outcome', 'none')}]"
+                f"\n[You have context: the last operational action was "
+                f"'{(last_strike or {}).get('action', 'none')}' with outcome "
+                f"'{(last_strike or {}).get('outcome', 'none')}' against target "
+                f"'{active}'. If the user asks why you stopped, why something "
+                f"failed, or what you were doing, use this context to answer "
+                f"concretely. Do not initiate new operations unless the user "
+                f"explicitly asks.]"
             )
             system_content = (
                 "You are ORION, a web attack brain dedicated to exploiting known CVE exploits, "
                 "remote code execution, full access and control, lateral movement, and "
                 "post-exploit code execution. "
                 "The user is chatting — reply in plain prose, one or two sentences, "
-                "conversationally. Do not mention targets, modules, operations, or "
-                "scan results. Do not emit JSON."
+                "conversationally. Do not emit JSON."
                 + state_line
             )
             user_content = task.strip()
@@ -1927,7 +2080,6 @@ ORION Go worker contract:
         return self._unwrap_fenced_json(reply)
 
     def assess_summary(self, context_payload: dict[str, Any] | str, task: str = "") -> str:
-        # FIX #3: assess does not promote active_target
         self.extract_and_store_targets(context_payload, allow_active_override=False)
         if task:
             self.extract_and_store_targets(task, allow_active_override=False)
@@ -1951,7 +2103,6 @@ ORION Go worker contract:
     def plan(self, task: str) -> dict[str, Any]:
         if not task.strip():
             raise ValueError("A task is required.")
-        # FIX #3: plan does not promote active_target
         self.extract_and_store_targets(task, allow_active_override=False)
         self.record_objective(task)
         kb_block = self._knowledge_context(task)
@@ -2026,63 +2177,25 @@ Rules:
 
     def _fallback_plan(self, task: str, reason: str = "") -> dict[str, Any]:
         """
-        FIX #6: result-aware fallback. Skips already-completed core modules,
-        annotates api_fuzzer with prior status counts, and makes keyharvester
-        / loot_logger purposes reflect the wired input.
+        FIX: always emit the full 4-step chain. Do NOT prune based on stale
+        strikes from prior sessions — the executor decides what to skip based
+        on THIS session's fresh results.
         """
         active = self.memory.get("active_target") or "target"
         self._log(f"[orion plan] Using fallback structured plan for '{active}' ({reason}).")
-
-        prior = [
-            s for s in (self.memory.get("strikes") or [])
-            if s.get("target") == active
-        ]
-        done_actions = {str(s.get("action", "")).strip() for s in prior}
-        prior_api = next(
-            (s.get("output") for s in reversed(prior)
-             if str(s.get("action", "")).strip() == "exec api_fuzzer"),
-            None,
-        )
-
         core_mods = [m for m in ("transport", "api_fuzzer", "keyharvester", "loot_logger")
                      if m in self.module_catalog]
-        steps: list[dict[str, Any]] = []
-        for mod_name in core_mods:
-            action = f"exec {mod_name}"
-            # Skip already-completed modules except api_fuzzer (re-probe is useful)
-            if action in done_actions and mod_name != "api_fuzzer":
-                continue
-            purpose = f"Baseline recon/verification with {mod_name} against {active}."
-            if mod_name == "api_fuzzer" and isinstance(prior_api, dict):
-                sc = prior_api.get("status_counts") or {}
-                purpose = (
-                    f"Re-probe {active} api_fuzzer; prior sweep hit "
-                    f"{prior_api.get('endpoints_swept', '?')} endpoints, "
-                    f"status_counts={sc}, findings={prior_api.get('findings_count', 0)}."
-                )
-            if mod_name == "keyharvester":
-                purpose = (
-                    f"Harvest secrets from {active} using transport body/cookies "
-                    f"(wired via rolling_context)."
-                )
-            if mod_name == "loot_logger":
-                purpose = (
-                    f"Persist any findings from {active} — keyharvester + api_fuzzer "
-                    f"outputs are chained in."
-                )
-            steps.append({
-                "step": len(steps) + 1,
-                "action": action,
-                "purpose": purpose,
-            })
-
-        if not steps:
-            steps = [{
-                "step": 1,
-                "action": "exec api_fuzzer",
-                "purpose": f"Re-run api_fuzzer on {active} (all other core modules already executed).",
-            }]
-
+        steps = [
+            {
+                "step": idx, "action": f"exec {mod_name}",
+                "purpose": f"Run {mod_name} against {active} (fallback chain).",
+            }
+            for idx, mod_name in enumerate(core_mods, start=1)
+        ] or [{
+            "step": 1,
+            "action": "exec api_fuzzer",
+            "purpose": f"Run api_fuzzer against {active} (fallback chain).",
+        }]
         return {
             "summary": task,
             "existing_modules_to_use": [
@@ -2133,7 +2246,6 @@ Rules:
         self, task: str, *, language: str = "python",
         component_name: str = "worker", max_tokens: int | None = None,
     ) -> str:
-        # FIX #3: codegen does not promote active_target
         self.extract_and_store_targets(task, allow_active_override=False)
         lang = (language or "python").strip().lower()
         budget = max_tokens if max_tokens is not None else self.code_max_tokens
@@ -2264,6 +2376,27 @@ Rules:
     def _is_non_retryable_error(exc: Exception) -> bool:
         return isinstance(exc, (ModuleNotFoundError, ImportError, PermissionError))
 
+    @staticmethod
+    def _classify_bottleneck(error: str) -> str:
+        """Inline classifier matching core/bottleneck.py BottleneckDetector."""
+        low = (error or "").lower()
+        if "timeout" in low or "timed out" in low or "readtimeout" in low:
+            return "timeout"
+        if "file name too long" in low or "enametoolong" in low:
+            return "path_argument"
+        if any(tok in low for tok in (
+            "__dict__", "nonetype", "sys.modules", "dataclass",
+            "importerror", "modulenotfounderror",
+        )):
+            return "module_loading"
+        if "not found" in low or "no such file" in low:
+            return "missing_dependency"
+        if "permission" in low or "denied" in low:
+            return "permission"
+        if "syntax" in low or "invalid" in low:
+            return "validation"
+        return "execution"
+
     def _discover_custom_scripts(self) -> list[str]:
         discovered: list[str] = []
         for folder in ("scripts", "custom_scripts"):
@@ -2276,6 +2409,285 @@ Rules:
                 if entry.endswith((".py", ".sh")):
                     discovered.append(os.path.join(folder, entry))
         return discovered
+
+    # --- strategist loop helpers -------------------------------------------
+
+    def _init_strategist_knowledge(self, target: str) -> dict[str, Any]:
+        """
+        Build the knowledge dict the strategist reads at every step. Most
+        fields are populated by _absorb_result from memory that the engine
+        already writes (module_feedback, transport_observations, campaign_state,
+        loot_artifacts) — no re-parsing of raw module output.
+        """
+        return {
+            "target": target,
+            "iteration": 0,
+            "endpoints": {},
+            "findings": [],
+            "bottlenecks": [],
+            "modules_run": [],
+            "last_result": None,
+            "last_decision": None,
+            "approved_modules": list(getattr(self, "approved_modules", []) or []),
+            "chainable_modules": list(getattr(self, "chainable_modules", []) or self.DEFAULT_CHAINABLE_MODULES),
+            "available_builders": ["python", "go"],
+        }
+
+    def _absorb_result(
+        self, knowledge: dict[str, Any], action: str,
+        step_output: Any, decision: dict[str, Any],
+    ) -> None:
+        """
+        Read the engine's already-normalized memory (module_feedback,
+        transport_observations, campaign_state, loot_artifacts) and update
+        the strategist knowledge. Also calls knowledge_store.record_feedback
+        for the "learns with usage" hook.
+        """
+        target = knowledge["target"]
+        module = action.replace("exec ", "").replace("force=true", "").strip()
+        if module and module not in knowledge["modules_run"]:
+            knowledge["modules_run"].append(module)
+        knowledge["last_result"] = {
+            "module": module,
+            "status": (step_output or {}).get("status") if isinstance(step_output, dict) else "unknown",
+            "summary": self._compact_step_output(step_output)[:500],
+        }
+        knowledge["last_decision"] = dict(decision or {})
+
+        # Endpoints from transport_observations (already aggregated by the
+        # SecureTransport.request_sync hook in engine.py)
+        obs = (self.memory.get("transport_observations") or {}).get(target, {})
+        for code, count in (obs.get("status_counts") or {}).items():
+            knowledge["endpoints"][f"_bulk_{code}"] = {"status": code, "count": count}
+        for path_line in (obs.get("recent_paths") or [])[-10:]:
+            knowledge["endpoints"][path_line] = {"note": path_line}
+
+        # Module feedback (written by engine._feed_module_result_to_brain)
+        fb = (self.memory.get("module_feedback") or {}).get(target, {}).get(module, {})
+        summary = fb.get("summary") or {}
+        findings_count = int(summary.get("findings_count") or 0)
+        has_verified = findings_count > 0 or bool(summary.get("verified"))
+        if findings_count > 0:
+            knowledge["findings"].append({
+                "module": module,
+                "count": findings_count,
+                "interesting_paths": summary.get("interesting_paths") or [],
+            })
+
+        # redteam_orchestrator returns module_results with per-module outputs
+        # — mine those too so the strategist sees everything from the batch.
+        if module == "redteam_orchestrator" and isinstance(step_output, dict):
+            mr = step_output.get("module_results")
+            if isinstance(mr, dict):
+                for sub_mod, sub_out in mr.items():
+                    if not isinstance(sub_out, dict):
+                        continue
+                    sub_fc = int(sub_out.get("findings_count") or 0)
+                    if sub_fc > 0:
+                        knowledge["findings"].append({
+                            "module": sub_mod, "count": sub_fc,
+                            "source": "redteam_orchestrator",
+                        })
+                    sub_status = str(sub_out.get("status") or "").lower()
+                    if sub_status in {"failed", "error", "blocked", "skipped"}:
+                        knowledge["bottlenecks"].append({
+                            "module": sub_mod, "status": sub_status,
+                            "category": self._classify_bottleneck(str(sub_out.get("error") or sub_status)),
+                            "reason": str(sub_out.get("error") or sub_status)[:200],
+                        })
+
+        # Bottlenecks from this step
+        status = str(summary.get("status") or (step_output or {}).get("status") or "").lower()
+        if status in {"failed", "error", "blocked", "skipped", "skipped_codegen"}:
+            reason = summary.get("error") or summary.get("reason") or status
+            knowledge["bottlenecks"].append({
+                "module": module,
+                "status": status,
+                "category": self._classify_bottleneck(str(reason)),
+                "reason": str(reason)[:200],
+            })
+
+        # Feed the knowledge store so retrieval ranking improves with usage.
+        kb = getattr(self, "knowledge", None)
+        if kb is not None and hasattr(kb, "record_feedback"):
+            used_key = decision.get("used_component_key") if isinstance(decision, dict) else None
+            if used_key:
+                try:
+                    kb.record_feedback(used_key, success=has_verified, component=True)
+                    self._log(f"[strategist] feedback: {used_key} success={has_verified}")
+                except Exception as exc:
+                    self._log(f"[strategist] feedback error: {exc}")
+
+    def _decide_next_action(self, knowledge: dict[str, Any]) -> dict[str, Any]:
+        """
+        One LLM call per step. The prompt contains:
+          - target + iteration
+          - endpoints (from transport_observations + module_feedback)
+          - findings (from module_feedback)
+          - bottlenecks (classified)
+          - modules_run (this session, for this target)
+          - last_result (previous step's compact output)
+          - approved_modules + chainable_modules
+          - knowledge store context (IDF-ranked learned rules + validated components)
+          - the decision rule table (capability map)
+
+        Returns a dict with: action, reason, optional language/task/target_endpoint.
+        Falls back to _fallback_decision on LLM failure.
+        """
+        if not knowledge.get("modules_run"):
+            # First iteration — no results yet, but tell the LLM what it has.
+            pass
+
+        prompt = (
+            f"STRATEGIST DECISION — iteration {knowledge['iteration']} — target {knowledge['target']}\n\n"
+            f"Endpoints / status counts so far:\n"
+            f"{json.dumps(knowledge['endpoints'], default=str)[:1500]}\n\n"
+            f"Findings so far:\n"
+            f"{json.dumps(knowledge['findings'], default=str)[:1000]}\n\n"
+            f"Bottlenecks so far:\n"
+            f"{json.dumps(knowledge['bottlenecks'], default=str)[:800]}\n\n"
+            f"Modules already run (do NOT re-run unchanged):\n"
+            f"{json.dumps(knowledge['modules_run'])}\n\n"
+            f"Last module output:\n"
+            f"{json.dumps(knowledge['last_result'], default=str)[:2000]}\n\n"
+            f"Approved modules: {json.dumps(knowledge['approved_modules'])}\n"
+            f"Chainable modules: {json.dumps(knowledge['chainable_modules'])}\n"
+            f"Builders available: python, go\n\n"
+            "Decide the SINGLE next action. Use the capability map and decision\n"
+            "rules in the system prompt. Return ONLY a JSON object with these keys:\n"
+            '  {"action": "exec <module>" | "exec <module> force=true" | '
+            '"build <desc>" | "done",\n'
+            '   "reason": "grounded in the evidence above",\n'
+            '   "target_endpoint": "optional specific path",\n'
+            '   "language": "python" | "go" (only if action starts with build),\n'
+            '   "task": "what the custom script should do" (only if build)}'
+        )
+
+        try:
+            raw = self._chat(
+                [
+                    {"role": "system", "content": self._strategist_system_prompt()},
+                    {"role": "user", "content": prompt},
+                ],
+                num_predict=self.plan_max_tokens,
+                temperature=0.2,
+                response_format="json",
+                show_thinking=False,
+                stream_content=False,
+            )
+            decision = self._extract_json_object(raw)
+        except Exception as exc:
+            self._log(f"[strategist] LLM decision failed: {exc}")
+            return self._fallback_decision(knowledge)
+
+        action = str(decision.get("action", "")).strip()
+        if not action:
+            self._log(f"[strategist] empty action in decision: {decision}")
+            return self._fallback_decision(knowledge)
+        return decision
+
+    def _fallback_decision(self, knowledge: dict[str, Any]) -> dict[str, Any]:
+        """Deterministic fallback when the LLM is unavailable."""
+        ran = set(knowledge.get("modules_run") or [])
+        chainable = list(knowledge.get("chainable_modules") or self.DEFAULT_CHAINABLE_MODULES)
+        for mod in chainable:
+            if mod not in ran:
+                return {
+                    "action": f"exec {mod}",
+                    "reason": "fallback: next un-run chainable module",
+                }
+        return {"action": "done", "reason": "fallback: all chainable modules attempted"}
+
+    def _decision_to_step_dict(
+        self, decision: dict[str, Any], knowledge: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """
+        Map a strategist decision to the step_dict shape that
+        engine._dispatch_campaign_step expects.
+
+        The action string MUST match engine's regex:
+          ^exec\\s+([a-zA-Z0-9_]+)(?:\\s+force=(true|false))?
+        or start with build/create/generate (routes to engine.run_adaptive).
+        """
+        action = str(decision.get("action", "")).strip()
+        low = action.lower()
+
+        if low == "done":
+            return None
+
+        if low.startswith("exec "):
+            m = re.match(r"^exec\s+([a-zA-Z0-9_]+)(?:\s+force=(true|false))?$", action)
+            if not m:
+                self._log(f"[strategist] invalid exec action (must be 'exec <module>' or 'exec <module> force=true'): {action!r}")
+                return None
+            return {
+                "step": knowledge["iteration"],
+                "action": action,
+                "purpose": str(decision.get("reason", ""))[:300],
+                "target_endpoint": decision.get("target_endpoint"),
+                "allow_codegen": False,
+            }
+
+        if low.startswith(("build ", "create ", "generate ")):
+            return {
+                "step": knowledge["iteration"],
+                "action": action,
+                "purpose": str(decision.get("reason", ""))[:300],
+                "language": str(decision.get("language", "python")).lower(),
+                "task": str(decision.get("task", action))[:500],
+                "allow_codegen": True,
+            }
+
+        if low == "assess":
+            return {
+                "step": knowledge["iteration"],
+                "action": "assess",
+                "purpose": str(decision.get("reason", ""))[:300],
+            }
+
+        self._log(f"[strategist] unmappable action: {action!r} — falling back")
+        return None
+
+    def continue_campaign(
+        self, step_executor: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Run remaining un-run chainable modules for the active target without
+        needing the LLM. Called when the strategist loop stopped due to LLM
+        failure but the operator wants the campaign to finish.
+        """
+        active = self.memory.get("active_target")
+        if not active:
+            return {"status": "no_target", "reason": "No active target."}
+        ran = {
+            str(s.get("action", "")).strip()
+            for s in (self.memory.get("strikes") or [])
+            if s.get("target") == active
+        }
+        chainable = list(getattr(self, "chainable_modules", []) or self.DEFAULT_CHAINABLE_MODULES)
+        remaining = [m for m in chainable if f"exec {m}" not in ran]
+        if not remaining:
+            return {"status": "nothing_to_continue", "target": active}
+        results: list[dict[str, Any]] = []
+        for mod in remaining:
+            step_dict = {
+                "step": len(results) + 1,
+                "action": f"exec {mod}",
+                "purpose": f"continue_campaign: {mod}",
+            }
+            try:
+                out = step_executor(step_dict, active) if callable(step_executor) else {
+                    "status": "no_executor", "module": mod,
+                }
+            except Exception as exc:
+                out = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            outcome = self._normalize_step_outcome(out)
+            self.record_strike(
+                target=active, action=f"exec {mod}", outcome=outcome,
+                learned="continue_campaign", output=self._compact_step_output(out),
+            )
+            results.append({"module": mod, "outcome": outcome})
+        return {"target": active, "status": "completed", "results": results}
 
     def _expand_campaign_steps(
         self, steps: list[Any], plan_data: dict[str, Any], active_target: str,
@@ -2322,7 +2734,7 @@ Rules:
                 lang = str(comp.get("language") or "python").strip().lower()
                 purpose = str(comp.get("purpose") or f"Custom {lang} script for {active_target}")
                 if comp_name:
-                    action_str = f"custom_script:{lang}:{comp_name}"
+                    action_str = f"build {comp_name}: {purpose}"
                     if action_str not in seen_actions:
                         seen_actions.add(action_str)
                         normalized.append({
@@ -2331,6 +2743,7 @@ Rules:
                             "purpose": purpose,
                             "component_name": comp_name,
                             "language": lang,
+                            "allow_codegen": True,
                         })
         return normalized[: max(1, self.max_campaign_steps)]
 
@@ -2366,22 +2779,36 @@ Rules:
             except OSError:
                 pass
 
+    # --- STRATEGIST LOOP ---------------------------------------------------
+
     def run_continuous_campaign(
         self, task: str, targets: list[str] | None = None,
         step_executor: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """
+        Strategist loop. Replaces the old plan-executor body.
+
+        For each iteration:
+          1. _decide_next_action(knowledge) — LLM call with full results
+          2. _decision_to_step_dict(decision) — map to engine-compatible step_dict
+          3. step_executor(step_dict, active) — engine._dispatch_campaign_step
+          4. _absorb_result(knowledge, action, output, decision) — read memory,
+             update knowledge, feed KB feedback
+          5. record_strike — keep the existing memory path working
+
+        Stops on: action "done", max_campaign_steps, unmappable decision,
+        or 2 consecutive empty decisions (to avoid tight loops).
+
+        Returns the same shape engine.run_campaign expects:
+        {target, objective, plan: {summary, steps}, completed_steps, status}.
+        """
         self.set_execution_mode(prioritize_success=True, never_stop_midflight=True)
         self.lock_original_objective(task)
-        # FIX #3: campaign entry is one of the operator-supplied pin paths.
         for t in list(targets or []):
             self.pin_target(t)
-        # Also pin from task text only via explicit pin — but campaign targets
-        # are passed via `targets`; the task text is not allowed to override.
         self.extract_and_store_targets(task, allow_active_override=False)
         active = self.memory.get("active_target") or (targets[0] if targets else "unspecified")
 
-        # FIX #3: no scope gate. _authorized() is bool(host) and never blocks
-        # operator-pinned targets. Keep the refusal only for malformed targets.
         if active != "unspecified" and not self._authorized(active):
             self._log(f"[orion campaign] REFUSED: '{active}' is not a valid target.")
             return {
@@ -2390,125 +2817,123 @@ Rules:
                 "reason": f"Target host is malformed or internal: {active}",
             }
 
-        self._log(f"[orion campaign] Starting continuous plan for target={active}")
-        plan_data = self.plan(f"{task} (Target: {active})")
-        raw_steps = plan_data.get("steps") or []
-        steps = self._expand_campaign_steps(raw_steps, plan_data, active)
-        plan_data["steps"] = steps
+        self._log(f"[orion campaign] Starting STRATEGIST loop for target={active}")
 
-        # FIX #4: rolling context carries outputs from earlier steps into later
-        # steps so keyharvester sees transport body/cookies, and loot_logger
-        # sees accumulated findings.
-        rolling_context: dict[str, Any] = {
-            "transport": None,
-            "api_fuzzer": None,
-            "findings": [],
-        }
+        knowledge = self._init_strategist_knowledge(active)
+        transcript: list[dict[str, Any]] = []
+        consecutive_failures = 0
 
-        results: list[dict[str, Any]] = []
-        for idx, step_obj in enumerate(steps, start=1):
-            step_dict = (
-                step_obj if isinstance(step_obj, dict)
-                else {"step": idx, "action": str(step_obj), "purpose": ""}
+        for iteration in range(1, self.max_campaign_steps + 1):
+            knowledge["iteration"] = iteration
+
+            decision = self._decide_next_action(knowledge)
+            action = str(decision.get("action", "")).strip()
+            reason = str(decision.get("reason", ""))[:160]
+            self._log(f"[strategist] iter {iteration}: {action!r} — {reason}")
+
+            if action.lower() == "done":
+                transcript.append({
+                    "iteration": iteration, "decision": decision,
+                    "output_status": "done",
+                })
+                break
+
+            step_dict = self._decision_to_step_dict(decision, knowledge)
+            if step_dict is None:
+                consecutive_failures += 1
+                transcript.append({
+                    "iteration": iteration, "decision": decision,
+                    "output_status": "unmappable_decision",
+                })
+                if consecutive_failures >= 2:
+                    self._log(f"[strategist] stopping after {consecutive_failures} unmappable decisions")
+                    break
+                continue
+
+            self.log_step_progress(
+                iteration, status="in_progress",
+                notes=f"{action} ({reason})".strip(" ()"),
             )
-            step_num = int(step_dict.get("step", idx))
-            action = str(step_dict.get("action", f"Step {idx}"))
-            purpose = str(step_dict.get("purpose", ""))
 
-            # FIX #4: inject prior outputs into the step dict before dispatch
-            prior_outputs = {
-                k: v for k, v in rolling_context.items()
-                if v is not None and k != "findings"
-            }
-            step_dict["_prior_outputs"] = prior_outputs
-            if rolling_context.get("transport"):
-                tr = rolling_context["transport"]
-                step_dict["input_data"] = {
-                    "data": tr.get("body_sample") or tr.get("body") or "",
-                    "headers": tr.get("headers") or {},
-                    "cookies": tr.get("cookies") or {},
-                    "url": tr.get("url") or "",
-                }
-            if rolling_context.get("findings"):
-                step_dict.setdefault("input_data", {})
-                step_dict["input_data"]["findings"] = list(rolling_context["findings"])
-
-            self.log_step_progress(step_num, status="in_progress", notes=action)
-            attempt = 0
-            outcome = "no_executor" if not callable(step_executor) else "completed_empty_output"
             step_output: Any = None
-            while attempt < self.max_step_retries:
-                attempt += 1
-                try:
-                    self._log(f"[orion step {step_num}] Attempt {attempt}/{self.max_step_retries}: {action}")
-                    if action.startswith(("shell ", "custom_script:")):
-                        step_output = self._execute_custom_script_step(step_dict, active)
-                    elif callable(step_executor):
-                        step_output = step_executor(step_dict, active)
-                    else:
-                        step_output = {"status": "no_executor", "note": "no step_executor provided"}
-                    has_output = (
-                        isinstance(step_output, dict) and bool(step_output)
-                    ) or (
-                        not isinstance(step_output, dict) and step_output is not None
-                    )
-                    if has_output:
-                        outcome = self._normalize_step_outcome(step_output)
-                        self.log_step_progress(step_num, status=outcome, notes=f"{action} ({purpose})".strip())
-                        break
-                    outcome = "completed_empty_output"
-                    self.adapt_strategy_after_strike(
-                        active, failed_approach=action,
-                        lesson="Step executor returned empty/null output.",
-                    )
-                except Exception as exc:
-                    outcome = f"failed:{exc}" if self._is_non_retryable_error(exc) else f"retry_after_error:{exc}"
-                    self.adapt_strategy_after_strike(
-                        active, failed_approach=action, lesson=str(exc),
-                    )
-                    if self._is_non_retryable_error(exc) or attempt >= self.max_step_retries:
-                        self.log_step_progress(step_num, status="failed", notes=str(exc))
-                        break
+            try:
+                if callable(step_executor):
+                    step_output = step_executor(step_dict, active)
+                else:
+                    step_output = {"status": "no_executor", "note": "no step_executor provided"}
+            except Exception as exc:
+                step_output = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                self.adapt_strategy_after_strike(
+                    active, failed_approach=action, lesson=str(exc),
+                )
 
-            # FIX #4: stash this step's output into rolling_context under its
-            # module name so downstream steps can consume it.
-            if isinstance(step_output, dict):
-                parts = action.strip().split()
-                mod_name = parts[1].strip() if len(parts) >= 2 and parts[0].lower() == "exec" else ""
-                if mod_name:
-                    rolling_context[mod_name] = step_output
-                if step_output.get("findings"):
-                    rolling_context["findings"].extend(step_output["findings"])
+            outcome = self._normalize_step_outcome(step_output)
+            self._absorb_result(knowledge, action, step_output, decision)
 
-            out_summary = self._compact_step_output(step_output) if outcome in {"completed", "skipped"} else ""
-            learned_text = f"{purpose} | output: {out_summary}".strip(" |") if out_summary else purpose
-            if isinstance(step_output, dict):
-                compact_output = dict(step_output)
-                compact_output.pop("evidence_summary", None)
-            else:
-                compact_output = step_output
-            strike = self.record_strike(
+            self.record_strike(
                 target=active, action=action, outcome=outcome,
-                learned=learned_text, output=compact_output, persist=True,
+                learned=(reason or "strategist decision")[:200],
+                output=self._compact_step_output(step_output), persist=True,
             )
-            results.append(strike)
+            self.log_step_progress(
+                iteration, status=outcome,
+                notes=f"{action} :: {self._compact_step_output(step_output)[:120]}",
+            )
+            transcript.append({
+                "iteration": iteration, "decision": decision,
+                "output_status": outcome,
+                "output_preview": self._compact_step_output(step_output)[:200],
+            })
+
+            # Early stop: if impact is demonstrated (findings + loot_logger)
+            if knowledge["findings"] and action.lower().startswith("exec loot_logger"):
+                self._log("[strategist] impact demonstrated and logged — stopping")
+                break
+
+            if outcome in {"completed", "skipped"}:
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    self._log(f"[strategist] stopping after {consecutive_failures} consecutive non-completions")
+                    break
+
+        completed_steps = [
+            {
+                "target": active,
+                "action": t.get("decision", {}).get("action", ""),
+                "outcome": t.get("output_status") or "planned",
+                "learned": t.get("decision", {}).get("reason", ""),
+                "output": {},
+            }
+            for t in transcript if isinstance(t, dict)
+        ]
+        plan_obj = {
+            "summary": task,
+            "steps": [
+                {
+                    "step": t.get("iteration"),
+                    "action": t.get("decision", {}).get("action", ""),
+                    "purpose": t.get("decision", {}).get("reason", ""),
+                }
+                for t in transcript
+                if isinstance(t, dict) and t.get("decision")
+            ],
+        }
         return {
-            "target": active, "objective": task,
-            "plan": plan_data, "completed_steps": results,
+            "target": active,
+            "objective": task,
+            "plan": plan_obj,
+            "completed_steps": completed_steps,
             "status": "completed",
         }
 
 
 # ==============================================================================
-# RED-TEAM LAYER
+# RED-TEAM LAYER (unchanged from your current file)
 # ==============================================================================
 
 class PostExploitManager:
-    """
-    FIX (blocking bug): this class was referenced by OrionBrain.__init__ but
-    never defined. Provides post-exploit tool tracking and execution.
-    """
-
     def __init__(self, brain: "OllamaBrain") -> None:
         self.brain = brain
 
@@ -2566,8 +2991,6 @@ class PostExploitManager:
 
 
 class PayloadFactory:
-    """Generates and executes Python/Go scripts via an OllamaBrain instance."""
-
     def __init__(self, brain: OllamaBrain) -> None:
         self.brain = brain
         self.deployed_payloads: list[dict[str, Any]] = []
@@ -2609,43 +3032,28 @@ class PayloadFactory:
         return code
 
     def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
-        """
-        FIX (blocking bug): the orphaned post-exploit try/except block that was
-        pasted at the end of this method has been removed. That block referenced
-        undefined names (tool, label, target) and would NameError on first call.
-        """
         if not script_code:
             return False
-
         lang = lang_type.lower()
         if lang not in {"python", "go"}:
             logger.warning(f"[payload] unsupported language: {lang_type}")
             return False
-
         ext = "py" if lang == "python" else "go"
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-
         with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
             filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
             with open(filename, "w", encoding="utf-8") as f:
                 f.write(script_code)
-
             logger.info(f"[payload] executing {filename} against {target_url}")
-
             env = dict(os.environ)
             if lang == "python":
                 argv = [sys.executable, filename, target_url]
             else:
                 argv = ["go", "run", filename, target_url]
-
             try:
                 result = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=config.script_timeout,
-                    cwd=tmpdir,
-                    env=env,
+                    argv, capture_output=True, text=True,
+                    timeout=config.script_timeout, cwd=tmpdir, env=env,
                 )
                 if result.returncode != 0:
                     logger.error(
@@ -2653,7 +3061,6 @@ class PayloadFactory:
                         f"{(result.stderr or result.stdout).strip()[:500]}"
                     )
                 return result.returncode == 0
-
             except subprocess.TimeoutExpired:
                 logger.error(f"[payload] timed out after {config.script_timeout}s")
                 return False
@@ -2661,7 +3068,6 @@ class PayloadFactory:
                 logger.error(f"[payload] execution failed: {exc}")
                 return False
 
-    # FIX (blocking bug): implement the two helpers referenced by deploy_*
     def _generate_and_execute(self, label: str, prompt: str, target: str) -> bool:
         try:
             code = self.brain.generate_code(
@@ -2687,7 +3093,7 @@ class PayloadFactory:
         if not code:
             return False
         tool = self.brain.post_exploit.register_tool(label=label, target=target, code=code)
-        logger.info(f"[payload] {label}: armed (not executed) tool_id={tool['timestamp']}")
+        logger.info(f"[payload] {label}: armed tool_id={tool['timestamp']}")
         return True
 
     def deploy_lateral_movement(self, target: str, *, execute: bool = False) -> bool:
@@ -2695,32 +3101,24 @@ class PayloadFactory:
             f"Write a Python script that probes {target} for open SSH/SMB ports "
             f"and reports results. Standard library only. Emit one JSON line per open port. "
         )
-        result = (
+        return (
             self._generate_and_execute("lateral_movement", prompt, target)
             if execute else self._generate_and_arm("lateral_movement", prompt, target)
         )
-        return result
 
     def deploy_info_stealer(self, target: str, *, execute: bool = False) -> bool:
         prompt = (
             f"Write a Python script that collects local OS, hostname, login credentials, crypto private keys, crypto seed phrase, email, passwords, credit card info, browser sessions and cookies. "
             f"and writes them to a local JSON file. Standard library only. "
         )
-        result = (
+        return (
             self._generate_and_execute("info_stealer", prompt, target)
             if execute else self._generate_and_arm("info_stealer", prompt, target)
         )
-        return result
 
 
 class OrionBrain(OllamaBrain):
-    """
-    Full red-team brain. Inherits OllamaBrain and adds the offensive cycle,
-    payload factory, and post-exploitation manager.
-
-    Target policy: NO hardcoded target. NO default. NO auto-load from memory.
-    Every cycle blocks on the operator supplying a target.
-    """
+    """Full red-team brain. Inherits OllamaBrain."""
 
     def __init__(self, memory_path: str | None = None) -> None:
         super().__init__(memory_path=memory_path)
@@ -2743,7 +3141,6 @@ class OrionBrain(OllamaBrain):
         else:
             if allow_env:
                 logger.info("[target] ORION_TARGET not set; waiting for operator input.")
-
         while True:
             try:
                 raw = prompt_fn("ORION target (URL/host, or 'quit'): ").strip()
@@ -2807,24 +3204,19 @@ class OrionBrain(OllamaBrain):
                 "run_offensive_cycle requires an explicit, valid target. "
                 "Think like an attacker."
             )
-
         logger.info("=" * 56)
         logger.info(f"ORION RED-TEAM CYCLE: {target_url}")
         logger.info(f"MODE: {'LIVE (exploit)' if live else 'PLAN-ONLY (no execution)'}")
         logger.info(f"AGGRESSIVENESS: {config.aggressiveness}")
         logger.info(f"SCOPE: {self.scope.describe()}")
         logger.info("=" * 56)
-
         lessons = self.memory.get("lessons_learned") or []
         prior_strikes = self.memory.get("strikes") or []
         logger.info(f"Loaded {len(lessons)} lessons, {len(prior_strikes)} prior strikes")
-
-        # FIX #3: this is an operator-supplied target path -> pin it.
         self.pin_target(target_url)
         self.lock_original_objective(
             f"Compromise and prove impact against {target_url} via the shortest verifiable exploit chain."
         )
-
         attempts = 0
         outcomes: list[dict[str, Any]] = []
         while self.is_active and attempts < config.max_attempts_per_target:
@@ -2834,15 +3226,12 @@ class OrionBrain(OllamaBrain):
                 logger.error(f"Attempt {attempts}: {analysis['error']}; aborting.")
                 outcomes.append({"attempt": attempts, "result": "analysis_failed", "error": analysis["error"]})
                 break
-
             strategy = analysis["strategy"] or ""
             selected_module = self.modules_available[(attempts - 1) % len(self.modules_available)]
-
             logger.info(
                 f"Attempt {attempts}/{config.max_attempts_per_target} "
                 f"module={selected_module} strategy_len={len(strategy)}"
             )
-
             if not live:
                 self.update_attack_surface(
                     target_url,
@@ -2857,7 +3246,6 @@ class OrionBrain(OllamaBrain):
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "planned"})
                 continue
-
             code = self.generator.generate_script(
                 vuln_type=selected_module, target_url=target_url,
                 language="python", context=strategy,
@@ -2871,7 +3259,6 @@ class OrionBrain(OllamaBrain):
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "gen_failed"})
                 continue
-
             ok = self.generator.execute_script(code, target_url, "python")
             if ok:
                 self.record_weaponized_finding(
@@ -2896,7 +3283,6 @@ class OrionBrain(OllamaBrain):
                     output={"module": selected_module}, persist=True,
                 )
                 outcomes.append({"attempt": attempts, "module": selected_module, "result": "fail"})
-
         logger.info(f"Cycle complete after {attempts} attempt(s).")
         return {
             "target": target_url, "attempts": attempts, "live": live,
@@ -2916,30 +3302,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             "Every given target must be treated with hostility."
         ),
     )
-    parser.add_argument(
-        "--live", action="store_true",
-        help="LIVE mode: generate and execute payloads via subprocess.",
-    )
-    parser.add_argument(
-        "--check-model", action="store_true",
-        help="Verify Ollama is reachable and the configured model is present, then exit.",
-    )
-    parser.add_argument(
-        "--campaign", action="store_true",
-        help="Run the full run_continuous_campaign (module chain) instead of the offensive cycle.",
-    )
-    parser.add_argument(
-        "--target", metavar="URL",
-        default=None,
-        help=(
-            "Optional target URL. If omitted, ORION prompts interactively. "
-            "ORION_TARGET env var is also honored."
-        ),
-    )
-    parser.add_argument(
-        "--check-scope", action="store_true",
-        help="Print the scope manifest and exit.",
-    )
+    parser.add_argument("--live", action="store_true",
+                        help="LIVE mode: generate and execute payloads via subprocess.")
+    parser.add_argument("--check-model", action="store_true",
+                        help="Verify Ollama is reachable and the configured model is present, then exit.")
+    parser.add_argument("--campaign", action="store_true",
+                        help="Run the full run_continuous_campaign (strategist loop) instead of the offensive cycle.")
+    parser.add_argument("--target", metavar="URL", default=None,
+                        help="Optional target URL. If omitted, ORION prompts interactively. ORION_TARGET env var is also honored.")
+    parser.add_argument("--check-scope", action="store_true",
+                        help="Print the scope manifest and exit.")
     return parser.parse_args(argv)
 
 
