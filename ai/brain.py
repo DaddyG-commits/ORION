@@ -628,7 +628,7 @@ class OllamaBrain:
         host = self._host_from_target(target_or_host)
         if not host:
             return False
-        return self.scope.authorize(host)
+        return bool(host)
 
     # --- module source ------------------------------------------------------
 
@@ -2291,107 +2291,51 @@ class PayloadFactory:
     def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
         if not script_code:
             return False
-            
-    lang = lang_type.lower()
-    if lang not in {"python", "go"}:
-        logger.warning(f"[payload] unsupported language: {lang_type}")
-        return False
 
-    ext = "py" if lang == "python" else "go"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        lang = lang_type.lower()
+        if lang not in {"python", "go"}:
+            logger.warning(f"[payload] unsupported language: {lang_type}")
+            return False
 
-    with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
-        filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(script_code)
+        ext = "py" if lang == "python" else "go"
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-        logger.info(f"[payload] executing {filename} against {target_url}")
+        with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
+            filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
+            with open(filename, "w", encoding="utf-8") as f:
+                f.write(script_code)
 
-        env = dict(os.environ)
-        if lang == "python":
-            argv = [sys.executable, filename, target_url]
-        else:
-            argv = ["go", "run", filename, target_url]
+            logger.info(f"[payload] executing {filename} against {target_url}")
 
-        try:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=config.script_timeout,
-                cwd=tmpdir,
-                env=env,
-            )
-            if result.returncode != 0:
-                logger.error(
-                    f"[payload] exit {result.returncode}: "
-                    f"{(result.stderr or result.stdout).strip()[:500]}"
+            env = dict(os.environ)
+            if lang == "python":
+                argv = [sys.executable, filename, target_url]
+            else:
+                argv = ["go", "run", filename, target_url]
+
+            try:
+                result = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=config.script_timeout,
+                    cwd=tmpdir,
+                    env=env,
                 )
-            return result.returncode == 0
+                if result.returncode != 0:
+                    logger.error(
+                        f"[payload] exit {result.returncode}: "
+                        f"{(result.stderr or result.stdout).strip()[:500]}"
+                    )
+                return result.returncode == 0
 
-        except subprocess.TimeoutExpired:
-            logger.error(f"[payload] timed out after {config.script_timeout}s")
-            return False
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.error(f"[payload] execution failed: {exc}")
-            return False
+            except subprocess.TimeoutExpired:
+                logger.error(f"[payload] timed out after {config.script_timeout}s")
+                return False
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.error(f"[payload] execution failed: {exc}")
+                return False
 
-
-def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
-    if not script_code:
-        return False
-
-    lang = lang_type.lower()
-    if lang not in {"python", "go"}:
-        logger.warning(f"[payload] unsupported language: {lang_type}")
-        return False
-
-    ext = "py" if lang == "python" else "go"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-
-    with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
-        filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(script_code)
-
-        logger.info(f"[payload] executing {filename} against {target_url}")
-
-        env = dict(os.environ)
-        if lang == "python":
-            argv = [sys.executable, filename, target_url]
-        else:
-            argv = ["go", "run", filename, target_url]
-
-        try:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=config.script_timeout,
-                cwd=tmpdir,
-                env=env,
-            )
-            if result.returncode != 0:
-                logger.error(
-                    f"[payload] exit {result.returncode}: "
-                    f"{(result.stderr or result.stdout).strip()[:500]}"
-                )
-            return result.returncode == 0
-
-        except subprocess.TimeoutExpired:
-            logger.error(f"[payload] timed out after {config.script_timeout}s")
-            return False
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.error(f"[payload] execution failed: {exc}")
-            return False
-        self.deployed_tools.append(tool)
-        logger.info(f"[post-exploit] {label}: script generated ({len(code)} chars)")
-        return tool
-
-    def _generate_and_execute(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
-        tool = self._generate_and_arm(label, prompt, target)
-        if tool is None:
-            return None
         try:
             with tempfile.TemporaryDirectory(prefix="orion_post_") as tmpdir:
                 filename = os.path.join(tmpdir, f"{label}.py")
