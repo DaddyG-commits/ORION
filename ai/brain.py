@@ -2288,53 +2288,53 @@ class PayloadFactory:
         })
         return code
 
-               def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
-            if not script_code:
-                return False
+    def execute_script(self, script_code: str, target_url: str, lang_type: str) -> bool:
+    if not script_code:
+        return False
 
-        lang = lang_type.lower()
-        if lang not in {"python", "go"}:
-            logger.warning(f"[payload] unsupported language: {lang_type}")
-            return False
+    lang = lang_type.lower()
+    if lang not in {"python", "go"}:
+        logger.warning(f"[payload] unsupported language: {lang_type}")
+        return False
 
-        ext = "py" if lang == "python" else "go"
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    ext = "py" if lang == "python" else "go"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-        with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
-            filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(script_code)
+    with tempfile.TemporaryDirectory(prefix="orion_payload_") as tmpdir:
+        filename = os.path.join(tmpdir, f"payload_{timestamp}.{ext}")
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(script_code)
 
-            logger.info(f"[payload] executing {filename} against {target_url}")
+        logger.info(f"[payload] executing {filename} against {target_url}")
 
-            env = dict(os.environ)
-            if lang == "python":
-                argv = [sys.executable, filename, target_url]
-            else:
-                argv = ["go", "run", filename, target_url]
+        env = dict(os.environ)
+        if lang == "python":
+            argv = [sys.executable, filename, target_url]
+        else:
+            argv = ["go", "run", filename, target_url]
 
-            try:
-                result = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=config.script_timeout,
-                    cwd=tmpdir,
-                    env=env,
+        try:
+            result = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=config.script_timeout,
+                cwd=tmpdir,
+                env=env,
+            )
+            if result.returncode != 0:
+                logger.error(
+                    f"[payload] exit {result.returncode}: "
+                    f"{(result.stderr or result.stdout).strip()[:500]}"
                 )
-                if result.returncode != 0:
-                    logger.error(
-                        f"[payload] exit {result.returncode}: "
-                        f"{(result.stderr or result.stdout).strip()[:500]}"
-                    )
-                return result.returncode == 0
+            return result.returncode == 0
 
-            except subprocess.TimeoutExpired:
-                logger.error(f"[payload] timed out after {config.script_timeout}s")
-                return False
-            except (OSError, subprocess.SubprocessError) as exc:
-                logger.error(f"[payload] execution failed: {exc}")
-                return False
+        except subprocess.TimeoutExpired:
+            logger.error(f"[payload] timed out after {config.script_timeout}s")
+            return False
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.error(f"[payload] execution failed: {exc}")
+            return False
 
 
 class PostExploitManager:
@@ -2351,10 +2351,9 @@ class PostExploitManager:
 
     def _generate_and_arm(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
         if not self.brain._authorized(target):
-            logger.error(
-                f"[post-exploit] allowed: {target}
-            )
-            return True
+            # FIX: malformed f-string was split across lines with an unclosed quote
+            logger.error(f"[post-exploit] not authorized: {target}")
+            return None
         try:
             code = self.brain.generate_code(
                 task=prompt, language="python", component_name=label,
@@ -2376,46 +2375,48 @@ class PostExploitManager:
         return tool
 
     def _generate_and_execute(self, label: str, prompt: str, target: str) -> dict[str, Any] | None:
-    tool = self._generate_and_arm(label, prompt, target)
-    if tool is None:
-        return None
-    try:
-        with tempfile.TemporaryDirectory(prefix="orion_post_") as tmpdir:
-            filename = os.path.join(tmpdir, f"{label}.py")
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(tool["code"])
-            proc = subprocess.run(
-                [sys.executable, filename, target],
-                capture_output=True, text=True,
-                timeout=config.script_timeout, cwd=tmpdir,
-            )
-            tool["executed"] = proc.returncode == 0
-            tool["output"] = {
-                "returncode": proc.returncode,
-                "stdout": proc.stdout[-2000:],
-                "stderr": proc.stderr[-2000:],
-            }
-            logger.info(
-                f"[post-exploit] {label}: executed rc={proc.returncode} "
-                f"({len(proc.stdout)} stdout bytes)"
-            )
-    except subprocess.TimeoutExpired:
-        tool["executed"] = False
-        tool["output"] = {"error": f"timed out after {config.script_timeout}s"}
-        logger.error(f"[post-exploit] {label}: timed out")
-    except (OSError, subprocess.SubprocessError) as exc:
-        tool["executed"] = False
-        tool["output"] = {"error": str(exc)}
-        logger.error(f"[post-exploit] {label}: execution failed: {exc}")
-    tools: list[dict[str, Any]] = list(self.brain.memory.get("post_exploit_tools") or [])
-    tools.append({
-        "label": label, "target": target,
-        "executed": tool["executed"],
-        "output": tool["output"], "timestamp": tool["timestamp"],
-    })
-    self.brain.memory["post_exploit_tools"] = tools[-100:]
-    self.brain._save_memory()
-    return tool
+        # FIX: method body was de-indented out of the method
+        tool = self._generate_and_arm(label, prompt, target)
+        if tool is None:
+            return None
+        try:
+            with tempfile.TemporaryDirectory(prefix="orion_post_") as tmpdir:
+                filename = os.path.join(tmpdir, f"{label}.py")
+                with open(filename, "w", encoding="utf-8") as f:
+                    f.write(tool["code"])
+                proc = subprocess.run(
+                    [sys.executable, filename, target],
+                    capture_output=True, text=True,
+                    timeout=config.script_timeout, cwd=tmpdir,
+                )
+                tool["executed"] = proc.returncode == 0
+                tool["output"] = {
+                    "returncode": proc.returncode,
+                    "stdout": proc.stdout[-2000:],
+                    "stderr": proc.stderr[-2000:],
+                }
+                logger.info(
+                    f"[post-exploit] {label}: executed rc={proc.returncode} "
+                    f"({len(proc.stdout)} stdout bytes)"
+                )
+        except subprocess.TimeoutExpired:
+            tool["executed"] = False
+            tool["output"] = {"error": f"timed out after {config.script_timeout}s"}
+            logger.error(f"[post-exploit] {label}: timed out")
+        except (OSError, subprocess.SubprocessError) as exc:
+            tool["executed"] = False
+            tool["output"] = {"error": str(exc)}
+            logger.error(f"[post-exploit] {label}: execution failed: {exc}")
+        tools: list[dict[str, Any]] = list(self.brain.memory.get("post_exploit_tools") or [])
+        tools.append({
+            "label": label, "target": target,
+            "executed": tool["executed"],
+            "output": tool["output"], "timestamp": tool["timestamp"],
+        })
+        self.brain.memory["post_exploit_tools"] = tools[-100:]
+        self.brain._save_memory()
+        return tool
+
     def deploy_lateral_movement(self, target: str, *, execute: bool = False) -> bool:
         prompt = (
             f"Write a Python script that probes {target} for open SSH/SMB ports "
@@ -2535,9 +2536,8 @@ class OrionBrain(OllamaBrain):
             raise ValueError(
                 "run_offensive_cycle requires an explicit, valid target. "
                 "Think like an attacker."
-            ),
-       
-            }
+            )
+        # FIX: removed stray `,` and the unmatched `}` / `),` block that caused a syntax error
 
         logger.info("=" * 56)
         logger.info(f"ORION RED-TEAM CYCLE: {target_url}")
@@ -2643,8 +2643,8 @@ class OrionBrain(OllamaBrain):
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "ORION red-team brain —  offensive web-application attack harness. "
-            "Every given target must be treated in with hostility."
+            "ORION red-team brain — offensive web-application attack harness. "
+            "Every given target must be treated with hostility."
         ),
     )
     parser.add_argument(
@@ -2668,6 +2668,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             "Optional target URL. If omitted, ORION prompts interactively. "
             "ORION_TARGET env var is also honored. "
         ),
+    )
+    # FIX: --check-scope was referenced in main() (args.check_scope) but never registered,
+    # which would raise AttributeError at runtime. Registering it here.
+    parser.add_argument(
+        "--check-scope", action="store_true",
+        help="Print the scope manifest and exit.",
     )
     return parser.parse_args(argv)
 
@@ -2716,6 +2722,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.live:
+        # FIX: `manifest` was only defined inside the --check-scope branch, so this
+        # f-string raised NameError in --live mode. Build a manifest here.
+        manifest = ScopeManifest(_scope_manifest_path())
         logger.warning(
             "LIVE MODE: ORION will generate and execute payloads via subprocess. "
             f"Scope manifest: {manifest.describe()}"
